@@ -159,10 +159,14 @@ def _remove_tracking_pixels(soup: BeautifulSoup) -> None:
         is_tiny = False
         if width and height:
             try:
-                w = int(str(width).replace("px", ""))
-                h = int(str(height).replace("px", ""))
-                if w <= 3 and h <= 3:
-                    is_tiny = True
+                # ⚡ Bolt Optimization: Fast-path non-numeric strings to avoid slow ValueError exceptions
+                w_str = str(width).replace("px", "").strip()
+                h_str = str(height).replace("px", "").strip()
+                if w_str.isdecimal() and h_str.isdecimal():
+                    w = int(w_str)
+                    h = int(h_str)
+                    if w <= 3 and h <= 3:
+                        is_tiny = True
             except (ValueError, TypeError):
                 pass
 
