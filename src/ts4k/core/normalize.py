@@ -680,6 +680,14 @@ def _strip_reply_chains(text: str) -> str:
     - "--- Original Message ---" blocks
     - Outlook-style "From: ... Sent: ... To: ... Subject: ..." blocks
     """
+    # ⚡ Bolt Optimization: Fast-path for early exit if no quote character or header indicator exists.
+    # Prevents expensive line-splitting, string-joining, and regex-evaluations when the text
+    # has no reply chain markers at all. Note that regex is case-insensitive, so we check lowercase.
+    if ">" not in text:
+        text_lower = text.lower()
+        if not any(marker in text_lower for marker in ("wrote", "original", "forwarded", "from", "sent")):
+            return text
+
     # First, remove "On ... wrote:" headers and everything after them that's
     # quoted. Match against emphasis-stripped lines — readable mode renders
     # these as "**On Mon ... wrote:**" or bolds the Outlook "From:/Sent:/
@@ -687,10 +695,16 @@ def _strip_reply_chains(text: str) -> str:
     # Line boundaries are unchanged by stripping, so the match's line offset
     # maps directly onto the original (unstripped) lines that get kept.
     orig_lines = text.split("\n")
-    stripped_text = "\n".join(
-        _EMPHASIS_PATTERN.sub("", line) if "*" in line or "_" in line else line
-        for line in orig_lines
-    )
+
+    # ⚡ Bolt Optimization: Only run emphasis stripping if there are emphasis markers
+    if "*" in text or "_" in text:
+        stripped_text = "\n".join(
+            _EMPHASIS_PATTERN.sub("", line) if "*" in line or "_" in line else line
+            for line in orig_lines
+        )
+    else:
+        stripped_text = text
+
     match = _REPLY_HEADER_PATTERN.search(stripped_text)
     if match:
         # Truncate at the start line of the matched header.
