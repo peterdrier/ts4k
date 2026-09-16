@@ -158,13 +158,20 @@ def _remove_tracking_pixels(soup: BeautifulSoup) -> None:
 
         is_tiny = False
         if width and height:
-            try:
-                w = int(str(width).replace("px", ""))
-                h = int(str(height).replace("px", ""))
-                if w <= 3 and h <= 3:
-                    is_tiny = True
-            except (ValueError, TypeError):
+            w_str = str(width).replace("px", "")
+            h_str = str(height).replace("px", "")
+            # ⚡ Bolt Optimization: Fast-path string check to skip slow exception handling
+            if (isinstance(width, str) and not w_str.strip().lstrip("+-").isdecimal()) or \
+               (isinstance(height, str) and not h_str.strip().lstrip("+-").isdecimal()):
                 pass
+            else:
+                try:
+                    w = int(w_str)
+                    h = int(h_str)
+                    if w <= 3 and h <= 3:
+                        is_tiny = True
+                except (ValueError, TypeError):
+                    pass
 
         # Check style for tiny dimensions
         if not is_tiny:
@@ -276,16 +283,24 @@ def _remove_unsubscribe_blocks_html(soup: BeautifulSoup) -> None:
 
 def _cell_colspan(cell) -> int:
     """Return a cell's colspan as an int, defaulting to 1 on malformed HTML."""
+    val = cell.get("colspan", 1)
+    # ⚡ Bolt Optimization: Fast-path string check to skip slow exception handling
+    if isinstance(val, str) and not val.strip().lstrip("+-").isdecimal():
+        return 1
     try:
-        return int(cell.get("colspan", 1))
+        return int(val)
     except (ValueError, TypeError):
         return 1
 
 
 def _cell_rowspan(cell) -> int:
     """Return a cell's rowspan as an int, defaulting to 1 on malformed HTML."""
+    val = cell.get("rowspan", 1)
+    # ⚡ Bolt Optimization: Fast-path string check to skip slow exception handling
+    if isinstance(val, str) and not val.strip().lstrip("+-").isdecimal():
+        return 1
     try:
-        return int(cell.get("rowspan", 1))
+        return int(val)
     except (ValueError, TypeError):
         return 1
 
