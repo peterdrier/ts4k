@@ -158,13 +158,18 @@ def _remove_tracking_pixels(soup: BeautifulSoup) -> None:
 
         is_tiny = False
         if width and height:
-            try:
-                w = int(str(width).replace("px", ""))
-                h = int(str(height).replace("px", ""))
-                if w <= 3 and h <= 3:
-                    is_tiny = True
-            except (ValueError, TypeError):
-                pass
+            # ⚡ Bolt Optimization: Use isdecimal() fast-path to skip expensive try...except
+            # for expected non-numeric HTML values like '100%' or 'auto'.
+            w_str = str(width).replace("px", "").strip()
+            h_str = str(height).replace("px", "").strip()
+            if w_str.isdecimal() and h_str.isdecimal():
+                try:
+                    w = int(w_str)
+                    h = int(h_str)
+                    if w <= 3 and h <= 3:
+                        is_tiny = True
+                except (ValueError, TypeError):
+                    pass
 
         # Check style for tiny dimensions
         if not is_tiny:
@@ -276,18 +281,36 @@ def _remove_unsubscribe_blocks_html(soup: BeautifulSoup) -> None:
 
 def _cell_colspan(cell) -> int:
     """Return a cell's colspan as an int, defaulting to 1 on malformed HTML."""
-    try:
-        return int(cell.get("colspan", 1))
-    except (ValueError, TypeError):
-        return 1
+    val = cell.get("colspan", 1)
+    # ⚡ Bolt Optimization: early return for ints and fast-path isdecimal() check
+    # to avoid expensive exceptions on non-numeric strings like "100%" or "auto".
+    if isinstance(val, int):
+        return val
+
+    val_str = str(val).strip()
+    if val_str.isdecimal():
+        try:
+            return int(val_str)
+        except (ValueError, TypeError):
+            pass
+    return 1
 
 
 def _cell_rowspan(cell) -> int:
     """Return a cell's rowspan as an int, defaulting to 1 on malformed HTML."""
-    try:
-        return int(cell.get("rowspan", 1))
-    except (ValueError, TypeError):
-        return 1
+    val = cell.get("rowspan", 1)
+    # ⚡ Bolt Optimization: early return for ints and fast-path isdecimal() check
+    # to avoid expensive exceptions on non-numeric strings like "100%" or "auto".
+    if isinstance(val, int):
+        return val
+
+    val_str = str(val).strip()
+    if val_str.isdecimal():
+        try:
+            return int(val_str)
+        except (ValueError, TypeError):
+            pass
+    return 1
 
 
 def _find_own_elements(parent, tag_names: set[str]) -> list:
