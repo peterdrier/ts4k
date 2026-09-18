@@ -20,6 +20,7 @@ from bs4 import BeautifulSoup, NavigableString
 # Public API
 # ---------------------------------------------------------------------------
 
+
 def normalize(html: str, mode: str = "compact") -> str:
     """Full normalization pipeline.
 
@@ -124,6 +125,7 @@ _HTML_TAG_PATTERN = re.compile(
     re.IGNORECASE,
 )
 
+
 def _looks_like_html(text: str) -> bool:
     """Determine if text is HTML rather than plain text.
 
@@ -146,8 +148,9 @@ _TRACKING_URL_PATTERN = re.compile(
     r"track|pixel|beacon|open\.|\.gif\?|"
     r"mailtrack|t\.co/|click\.|/o\.gif|"
     r"spacer|transparent|/t\?|wf\.gif",
-    re.IGNORECASE
+    re.IGNORECASE,
 )
+
 
 def _remove_tracking_pixels(soup: BeautifulSoup) -> None:
     """Remove 1x1 images, pixel trackers, and invisible images."""
@@ -192,6 +195,7 @@ _STYLE_HIDDEN_PATTERN = re.compile(
     re.IGNORECASE,
 )
 
+
 def _is_hidden_element(tag) -> bool:
     """Filter for :func:`_remove_hidden_elements` — one predicate so the
     tree is traversed once instead of three times.
@@ -229,6 +233,7 @@ _UNSUB_PATTERNS_HTML = re.compile(
     re.IGNORECASE,
 )
 
+
 def _remove_unsubscribe_blocks_html(soup: BeautifulSoup) -> None:
     """Remove unsubscribe / email preference sections from HTML before text conversion.
 
@@ -244,7 +249,10 @@ def _remove_unsubscribe_blocks_html(soup: BeautifulSoup) -> None:
         href = a.get("href", "")
         # ⚡ Bolt Optimization: short-circuit checking text content (which calls get_text())
         # by checking href first, saving text extraction cost on actual unsub links.
-        if "unsubscribe" in href.lower() or "unsubscribe" in a.get_text(strip=True).lower():
+        if (
+            "unsubscribe" in href.lower()
+            or "unsubscribe" in a.get_text(strip=True).lower()
+        ):
             unsub_links.append(a)
 
     for a in unsub_links:
@@ -276,16 +284,26 @@ def _remove_unsubscribe_blocks_html(soup: BeautifulSoup) -> None:
 
 def _cell_colspan(cell) -> int:
     """Return a cell's colspan as an int, defaulting to 1 on malformed HTML."""
+    # ⚡ Bolt Optimization: Use isinstance(val, int) fast-path to bypass int() cast
+    # and exception handling when the default integer value (1) is returned for missing attributes.
+    val = cell.get("colspan", 1)
+    if isinstance(val, int):
+        return val
     try:
-        return int(cell.get("colspan", 1))
+        return int(val)
     except (ValueError, TypeError):
         return 1
 
 
 def _cell_rowspan(cell) -> int:
     """Return a cell's rowspan as an int, defaulting to 1 on malformed HTML."""
+    # ⚡ Bolt Optimization: Use isinstance(val, int) fast-path to bypass int() cast
+    # and exception handling when the default integer value (1) is returned for missing attributes.
+    val = cell.get("rowspan", 1)
+    if isinstance(val, int):
+        return val
     try:
-        return int(cell.get("rowspan", 1))
+        return int(val)
     except (ValueError, TypeError):
         return 1
 
@@ -367,9 +385,7 @@ def _convert_tables(soup: BeautifulSoup, mode: str = "compact") -> None:
             if mode == "readable":
                 # Unwrap only this table's own structure so nested tables
                 # and inline markup survive for html2text
-                own = _find_own_elements(
-                    table, {"thead", "tbody", "tr", "th", "td"}
-                )
+                own = _find_own_elements(table, {"thead", "tbody", "tr", "th", "td"})
                 # Unwrapping td/tr drops the tag boundaries that kept
                 # adjacent cells/rows apart — "<td>Logo</td><td>Nav</td>"
                 # would collapse to "LogoNav". Insert a space after each
@@ -432,8 +448,7 @@ def _convert_tables(soup: BeautifulSoup, mode: str = "compact") -> None:
                 r_cells = _own_cells(row)
                 has_any_th = has_any_th or any(c.name == "th" for c in r_cells)
                 clean = all(
-                    _cell_colspan(c) == 1 and _cell_rowspan(c) == 1
-                    for c in r_cells
+                    _cell_colspan(c) == 1 and _cell_rowspan(c) == 1 for c in r_cells
                 )
                 nonempty = any(c.get_text(strip=True) for c in r_cells)
                 if carried == 0 and clean and nonempty and len(r_cells) == max_cols:
@@ -510,9 +525,7 @@ def _convert_tables(soup: BeautifulSoup, mode: str = "compact") -> None:
             # very shift this degrade path exists to avoid.
             carried: list[list[int]] = []  # [remaining_rows, col, colspan]
             for row in rows:
-                occupied = {
-                    i for _, col, cs in carried for i in range(col, col + cs)
-                }
+                occupied = {i for _, col, cs in carried for i in range(col, col + cs)}
                 r_cells = _own_cells(row)
 
                 # Walk the grid, assigning each own cell to the next free
@@ -531,9 +544,7 @@ def _convert_tables(soup: BeautifulSoup, mode: str = "compact") -> None:
                         # Counted from this row, then decremented once at
                         # the end of it, so the span starts biting on the
                         # next row — which is the first that omits the cell.
-                        carried.append(
-                            [len(rows) if rs == 0 else rs, col, span]
-                        )
+                        carried.append([len(rows) if rs == 0 else rs, col, span])
                     # A colspan cell's own extra columns need no blank —
                     # it already renders as one wide field.
                     col += span
@@ -571,6 +582,7 @@ def _convert_tables(soup: BeautifulSoup, mode: str = "compact") -> None:
 # ---------------------------------------------------------------------------
 # HTML → Text conversion
 # ---------------------------------------------------------------------------
+
 
 def _html_to_text(html: str, mode: str = "compact") -> str:
     """Convert HTML to plain text using html2text.
@@ -625,8 +637,16 @@ def _html_to_text(html: str, mode: str = "compact") -> str:
         # Skip tracking/click-through URLs
         # ⚡ Bolt Optimization: using tuple instead of list for slightly faster allocation
         tracking_indicators = (
-            "click.", "track.", "trk.", "redirect.", "go.", "link.",
-            "mailchi.mp", "list-manage", "sendgrid", "mailgun",
+            "click.",
+            "track.",
+            "trk.",
+            "redirect.",
+            "go.",
+            "link.",
+            "mailchi.mp",
+            "list-manage",
+            "sendgrid",
+            "mailgun",
         )
         if any(ind in url.lower() for ind in tracking_indicators):
             return link_text
@@ -642,6 +662,7 @@ def _html_to_text(html: str, mode: str = "compact") -> str:
     text = _MAILTO_CLEANUP_PATTERN.sub("", text)
 
     return text
+
 
 # ⚡ Bolt Optimization: Pre-compiled regex patterns for _html_to_text
 _MD_LINK_PATTERN = re.compile(r"\[([^\]]+)\]\(([^)]+)\)")
@@ -774,7 +795,8 @@ def _strip_signatures(text: str) -> str:
         # delimiter can't be destroyed by this.
         emphasis_stripped = (
             _EMPHASIS_PATTERN.sub("", stripped)
-            if "*" in stripped or "_" in stripped else stripped
+            if "*" in stripped or "_" in stripped
+            else stripped
         )
         if emphasis_stripped and _SIGNATURE_TRIGGER_PATTERN.match(emphasis_stripped):
             sig_start = i
@@ -818,6 +840,7 @@ def _strip_unsubscribe_text(text: str) -> str:
 _TRAILING_WS_PATTERN = re.compile(r"[ \t]+$", flags=re.MULTILINE)
 _MULTIPLE_NEWLINES_PATTERN = re.compile(r"\n{3,}")
 
+
 def _collapse_whitespace(text: str) -> str:
     """Collapse multiple blank lines, trailing spaces, normalize whitespace."""
     # ⚡ Bolt Optimization: Use module-level pre-compiled regex objects for ~1.5x speedup
@@ -840,6 +863,7 @@ def _collapse_whitespace(text: str) -> str:
 # ---------------------------------------------------------------------------
 # Header normalization helpers
 # ---------------------------------------------------------------------------
+
 
 def _normalize_date(date_str: str) -> str:
     """Convert various date formats to ISO 8601 UTC."""
@@ -894,6 +918,7 @@ def _normalize_address(addr: str) -> str:
 _SUBJECT_PREFIX_PATTERN = re.compile(r"^((?:Re|Fwd?)\s*:\s*)+", re.IGNORECASE)
 _SUBJECT_RE_PATTERN = re.compile(r"^(?:Re\s*:\s*)+", re.IGNORECASE)
 _SUBJECT_FWD_PATTERN = re.compile(r"^(?:Fwd?\s*:\s*)+", re.IGNORECASE)
+
 
 def _normalize_subject(subject: str) -> str:
     """Clean up subject lines — strip redundant Re:/Fwd: prefixes."""
