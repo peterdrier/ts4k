@@ -152,9 +152,14 @@ _TRACKING_URL_PATTERN = re.compile(
 def _remove_tracking_pixels(soup: BeautifulSoup) -> None:
     """Remove 1x1 images, pixel trackers, and invisible images."""
     for img in soup.find_all("img"):
+        # ⚡ Bolt Optimization: access tag.attrs directly to bypass wrapper function overhead
+        attrs = img.attrs
+        if attrs is None:
+            continue
+
         # Check for explicit 1x1 dimensions
-        width = img.get("width", "")
-        height = img.get("height", "")
+        width = attrs.get("width", "")
+        height = attrs.get("height", "")
 
         is_tiny = False
         if width and height:
@@ -168,18 +173,18 @@ def _remove_tracking_pixels(soup: BeautifulSoup) -> None:
 
         # Check style for tiny dimensions
         if not is_tiny:
-            style = img.get("style", "")
+            style = attrs.get("style", "")
             if style and _STYLE_TINY_PATTERN.search(style):
                 is_tiny = True
 
         # Check for common tracking pixel URL patterns
         if not is_tiny:
-            src = img.get("src", "")
+            src = attrs.get("src", "")
             if src and _TRACKING_URL_PATTERN.search(src):
                 is_tiny = True
 
         # Check for images with no alt text and very small size
-        if not img.get("alt") and is_tiny:
+        if not attrs.get("alt") and is_tiny:
             img.decompose()
         elif is_tiny:
             img.decompose()
@@ -202,7 +207,11 @@ def _is_hidden_element(tag) -> bool:
     """
     if tag.has_attr("hidden"):
         return True
-    style = tag.get("style")
+    # ⚡ Bolt Optimization: access tag.attrs directly to bypass wrapper function overhead
+    attrs = tag.attrs
+    if attrs is None:
+        return False
+    style = attrs.get("style")
     if not style:
         return False
     if _STYLE_HIDDEN_PATTERN.search(style):
@@ -241,7 +250,8 @@ def _remove_unsubscribe_blocks_html(soup: BeautifulSoup) -> None:
         # After decomposing a parent, child tags lose their .attrs — guard against that
         if a.attrs is None:
             continue
-        href = a.get("href", "")
+        # ⚡ Bolt Optimization: access tag.attrs directly to bypass wrapper function overhead
+        href = a.attrs.get("href", "")
         # ⚡ Bolt Optimization: short-circuit checking text content (which calls get_text())
         # by checking href first, saving text extraction cost on actual unsub links.
         if "unsubscribe" in href.lower() or "unsubscribe" in a.get_text(strip=True).lower():
@@ -276,16 +286,24 @@ def _remove_unsubscribe_blocks_html(soup: BeautifulSoup) -> None:
 
 def _cell_colspan(cell) -> int:
     """Return a cell's colspan as an int, defaulting to 1 on malformed HTML."""
+    # ⚡ Bolt Optimization: access tag.attrs directly to bypass wrapper function overhead
+    attrs = cell.attrs
+    if attrs is None:
+        return 1
     try:
-        return int(cell.get("colspan", 1))
+        return int(attrs.get("colspan", 1))
     except (ValueError, TypeError):
         return 1
 
 
 def _cell_rowspan(cell) -> int:
     """Return a cell's rowspan as an int, defaulting to 1 on malformed HTML."""
+    # ⚡ Bolt Optimization: access tag.attrs directly to bypass wrapper function overhead
+    attrs = cell.attrs
+    if attrs is None:
+        return 1
     try:
-        return int(cell.get("rowspan", 1))
+        return int(attrs.get("rowspan", 1))
     except (ValueError, TypeError):
         return 1
 
