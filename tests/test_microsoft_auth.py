@@ -43,11 +43,11 @@ class TestGetCredentials:
 
     @patch("ts4k.auth.microsoft.msal.PublicClientApplication")
     def test_silent_token_load(self, mock_app_cls, tmp_path):
-        """When a cached token exists, acquire_token_silent succeeds."""
+        """When a cached token exists, acquire_token_silent_with_error succeeds."""
         mock_app = MagicMock()
         mock_app_cls.return_value = mock_app
         mock_app.get_accounts.return_value = [{"username": "user@contoso.com"}]
-        mock_app.acquire_token_silent.return_value = {
+        mock_app.acquire_token_silent_with_error.return_value = {
             "access_token": "silent-token-123",
         }
         # Provide a mock cache that doesn't need persistence
@@ -62,7 +62,7 @@ class TestGetCredentials:
             )
 
         assert result["access_token"] == "silent-token-123"
-        mock_app.acquire_token_silent.assert_called_once()
+        mock_app.acquire_token_silent_with_error.assert_called_once()
         mock_app.initiate_device_flow.assert_not_called()
 
     @patch("ts4k.auth.microsoft.msal.PublicClientApplication")
@@ -162,7 +162,7 @@ class TestGetCredentials:
         mock_app = MagicMock()
         mock_app_cls.return_value = mock_app
         mock_app.get_accounts.return_value = [{"username": "u"}]
-        mock_app.acquire_token_silent.return_value = {"access_token": "t"}
+        mock_app.acquire_token_silent_with_error.return_value = {"access_token": "t"}
         mock_cache = MagicMock()
         mock_cache.has_state_changed = False
 
@@ -220,7 +220,7 @@ class TestValidateToken:
         mock_app = MagicMock()
         mock_app_cls.return_value = mock_app
         mock_app.get_accounts.return_value = [{"username": "user@contoso.com"}]
-        mock_app.acquire_token_silent.return_value = {
+        mock_app.acquire_token_silent_with_error.return_value = {
             "access_token": "tok-123",
             "expires_in": 3600,
         }
@@ -248,7 +248,7 @@ class TestValidateToken:
         mock_app = MagicMock()
         mock_app_cls.return_value = mock_app
         mock_app.get_accounts.return_value = [{"username": "user@contoso.com"}]
-        mock_app.acquire_token_silent.return_value = None
+        mock_app.acquire_token_silent_with_error.return_value = None
 
         mock_cache = MagicMock()
         mock_cache.has_state_changed = False
@@ -265,6 +265,39 @@ class TestValidateToken:
             )
 
         assert result.status == "auth"
+        assert result.detail.strip() != "silent acquisition failed:"
+        assert "no refresh token" in result.detail
+
+    @patch("ts4k.auth.microsoft.msal.PublicClientApplication")
+    def test_silent_error_detail_has_code_only(self, mock_app_cls, tmp_path):
+        """AADSTS code kept; trace/correlation IDs and timestamp stripped."""
+        mock_app = MagicMock()
+        mock_app_cls.return_value = mock_app
+        mock_app.get_accounts.return_value = [{"username": "user@contoso.com"}]
+        mock_app.acquire_token_silent_with_error.return_value = {
+            "error": "invalid_grant",
+            "error_description": (
+                "AADSTS50173: The provided grant has expired due to it being revoked.\r\n"
+                "Trace ID: 0b1c2d3e-aaaa-bbbb-cccc-111122223333\r\n"
+                "Correlation ID: 99887766-aaaa-bbbb-cccc-444455556666\r\n"
+                "Timestamp: 2026-12-01 10:00:00Z"
+            ),
+        }
+        mock_cache = MagicMock()
+        mock_cache.has_state_changed = False
+        cache_file = tmp_path / "microsoft" / "test-client" / "token_cache.json"
+        cache_file.parent.mkdir(parents=True)
+        cache_file.write_text("{}")
+
+        with patch("ts4k.auth.microsoft.msal.SerializableTokenCache", return_value=mock_cache):
+            result = validate_token("test-client", config_dir=tmp_path)
+
+        assert result.status == "auth"
+        assert "AADSTS50173" in result.detail
+        assert "Trace ID" not in result.detail
+        assert "Correlation" not in result.detail
+        assert "Timestamp" not in result.detail
+        assert "0b1c2d3e" not in result.detail
 
     def test_no_cache_file(self, tmp_path):
         """No token cache file — returns auth."""
@@ -333,7 +366,7 @@ class TestCorruptCacheRecovery:
         mock_app = MagicMock()
         mock_app_cls.return_value = mock_app
         mock_app.get_accounts.return_value = [{"username": "u@x.com"}]
-        mock_app.acquire_token_silent.return_value = {"access_token": "tok"}
+        mock_app.acquire_token_silent_with_error.return_value = {"access_token": "tok"}
 
         result = get_credentials("test-client", config_dir=tmp_path)
 

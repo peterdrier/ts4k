@@ -135,7 +135,7 @@ class TestByteBudgets:
 
     Byte counts are a stand-in for tokens: across these payloads the ratio is
     ~2.3 bytes/token, so a large token regression shows up as a proportional
-    byte regression.  Ceilings are the measured size plus roughly 15% headroom
+    byte regression.  Ceilings are the measured size plus roughly 10% headroom
     — loose enough for incremental edits, tight enough that a multiple-x
     overrun fails immediately instead of going unnoticed for months.
     """
@@ -144,17 +144,17 @@ class TestByteBudgets:
         """Skill self-doc rides in every call; guard its size without an API key."""
         from ts4k.commands import skill_reference
 
-        basic = len(skill_reference("basic").encode("utf-8"))  # 2884 bytes at time of writing
-        more = len(skill_reference("more").encode("utf-8"))  # 1197 bytes at time of writing
+        basic = len(skill_reference("basic").encode("utf-8"))  # 3125 bytes at time of writing
+        more = len(skill_reference("more").encode("utf-8"))  # 1357 bytes at time of writing
 
-        assert basic < 3300, f"Tier 1 skill ref is {basic} bytes (budget: 3300)"
-        assert more < 1400, f"Tier 2 skill ref is {more} bytes (budget: 1400)"
+        assert basic < 3450, f"Tier 1 skill ref is {basic} bytes (budget: 3450)"
+        assert more < 1500, f"Tier 2 skill ref is {more} bytes (budget: 1500)"
 
     def test_mcp_schema_bytes(self):
         """Serialized MCP tool schemas — proxy for the per-call tool context."""
-        payload = len(json.dumps(_get_tool_schemas()).encode("utf-8"))  # 12872 bytes at time of writing
+        payload = len(json.dumps(_get_tool_schemas()).encode("utf-8"))  # 12425 bytes at time of writing
 
-        assert payload < 14800, f"MCP tool schemas are {payload} bytes (budget: 14800)"
+        assert payload < 13700, f"MCP tool schemas are {payload} bytes (budget: 13700)"
 
 
 @pytest.mark.skipif(
@@ -200,10 +200,7 @@ class TestTokenEfficiency:
         against MODEL for 12 tools; budget is that plus headroom for minor
         additions.
 
-        This is a re-baseline, not a target that is being met: the old 2300
-        budget predates the calendar tools (cal, cal_create, cal_manage) and a
-        different tokenizer.  Trimming the tool surface back toward 2300 is
-        separate work — see the follow-up issue.
+        Deliberate budget (12 tools incl. calendar), not a trimming target.
         """
         client = _make_client()
         tools = _get_tool_schemas()
@@ -226,10 +223,8 @@ class TestTokenEfficiency:
         Measured against MODEL: tier 1 is 1220 tokens, tier 2 is 505.  Budgets
         are those plus headroom.
 
-        Like the MCP context above, this is an honest re-baseline of a budget
-        that was never being met, not a claim that 200 tokens was wrong as a
-        goal.  Cutting the skill text back is separate work — see the follow-up
-        issue.
+        Deliberate budgets, not trimming targets: the `ts` skill stub only says
+        "Run `ts4k skill`", so tier 1 loads once per session, not on every call.
         """
         from ts4k.commands import skill_reference
 
