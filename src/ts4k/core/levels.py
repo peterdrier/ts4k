@@ -100,18 +100,18 @@ _O365_SCOPES: dict[AccessLevel, list[str]] = {
     ],
     AccessLevel.MODIFY: [
         "https://graph.microsoft.com/Mail.ReadWrite",
-        "https://graph.microsoft.com/Mail.Read.Shared",
+        "https://graph.microsoft.com/Mail.ReadWrite.Shared",
         "https://graph.microsoft.com/User.Read",
     ],
     AccessLevel.DRAFT: [
         "https://graph.microsoft.com/Mail.ReadWrite",
-        "https://graph.microsoft.com/Mail.Read.Shared",
+        "https://graph.microsoft.com/Mail.ReadWrite.Shared",
         "https://graph.microsoft.com/User.Read",
     ],
     AccessLevel.SEND: [
         "https://graph.microsoft.com/Mail.ReadWrite",
         "https://graph.microsoft.com/Mail.Send",
-        "https://graph.microsoft.com/Mail.Read.Shared",
+        "https://graph.microsoft.com/Mail.ReadWrite.Shared",
         "https://graph.microsoft.com/User.Read",
     ],
 }
