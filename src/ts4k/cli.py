@@ -873,6 +873,18 @@ async def _cmd_draft_async(args: argparse.Namespace) -> None:
     print(result)
 
 
+async def _cmd_send_async(args: argparse.Namespace) -> None:
+    rt = RefTable()
+    rt.load(_refs_path(getattr(args, "key", None)))
+    print(await commands.send_message(
+        source=args.source,
+        body=args.body,
+        to=args.to,
+        reply_to=args.reply_to,
+        ref_table=rt,
+    ))
+
+
 def _cmd_filter(args: argparse.Namespace) -> None:
     action = getattr(args, "action", None)
     value = getattr(args, "value", None)
@@ -1925,6 +1937,30 @@ def _build_parser() -> argparse.ArgumentParser:
     dr_create.add_argument("--reply-to", help="Message ID to reply to (threads the draft)")
     dr_create.add_argument("--key", "-k", help="Ref key for resolving short refs (e.g. life)")
     dr.set_defaults(func=_cmd_draft_async)
+
+    # --- send (WhatsApp text only; CLI only, never an MCP tool) ---
+    sn = subparsers.add_parser(
+        "send",
+        help="Send a WhatsApp text message (guarded)",
+        description=(
+            "Send a WhatsApp text message. Requires level=send on the source. "
+            "Text only; every message is prefixed with a robot emoji; only 1-1 "
+            "chats where you have sent 5+ messages yourself."
+        ),
+        epilog=(
+            "examples:\n"
+            '  ts4k send -s w --to 34600123456 --body "On my way"\n'
+            '  ts4k send -s w --reply-to 3 --body "Thanks!"'
+        ),
+        formatter_class=argparse.RawDescriptionHelpFormatter,
+    )
+    sn.add_argument("--source", "-s", required=True, help="WhatsApp source prefix (e.g. w)")
+    sn_to = sn.add_mutually_exclusive_group(required=True)
+    sn_to.add_argument("--to", help="1-1 chat JID or phone number (names are not resolved)")
+    sn_to.add_argument("--reply-to", help="Message ref/ID; sends to that message's chat")
+    sn.add_argument("--body", required=True, help="Message text")
+    sn.add_argument("--key", "-k", help="Ref key for resolving short refs (e.g. life)")
+    sn.set_defaults(func=_cmd_send_async)
 
     # --- status / st ---
     st = subparsers.add_parser(

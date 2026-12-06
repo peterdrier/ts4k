@@ -123,6 +123,22 @@ There is no OAuth, no cloud credential, and no login flow. Two separate things a
 - **WhatsApp → bridge**: the QR pairing from Step 2. Lives in the bridge, done once.
 - **ts4k → bridge**: challenge-response over the shared key. Each request goes out unsigned, the bridge answers `401` with a single-use nonce, and ts4k re-sends an HMAC over the method, path, nonce and body — over a fresh connection. Nothing replayable is ever sent, so capturing a request buys an attacker only that one request.
 
+## Sending
+
+Off by default. An agent that reads messages and can send can be steered by an incoming message into exfiltrating the archive, so the bridge keeps send off its MCP surface and ts4k keeps it CLI-only (no MCP tool). To enable, re-add the source with `level=send`:
+
+```bash
+ts4k src add w whatsapp bridge_token_file=/path/to/api_token level=send
+ts4k send -s w --to 34600123456 --body "On my way"     # or --to <jid>, or --reply-to REF
+```
+
+Guardrails, enforced in the adapter and failing closed:
+
+- **Text only** — no media; a media path would be a bridge filesystem path, i.e. an exfil route.
+- **🤖 prefix** — every message starts with "🤖 " (not doubled if already there).
+- **Allowlist** — 1-1 chats only (no groups, broadcast, status or newsletters), and only chats where you have sent at least 5 messages yourself. Checked live against that exact chat JID; names are never resolved, and history under a different JID (e.g. a LID alias) does not count — use the JID from listings.
+- **HTTP transport only** — sends over the bridge's authenticated `POST /api/send`.
+
 ## Rollback to the stdio server
 
 The Python MCP server (`whatsapp-mcp-server/`) still exists and still reads the same database. To point ts4k back at it:

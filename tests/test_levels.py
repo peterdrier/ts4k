@@ -65,8 +65,8 @@ class TestCheckLevel:
             check_level(AccessLevel.SEND, AccessLevel.SEND, "send_message")
 
     def test_check_level_send_blocked_for_messaging(self):
-        """SEND is blocked for non-gcal providers (the default)."""
-        with pytest.raises(NotImplementedError, match="never sends messages"):
+        """SEND is blocked for email / unspecified providers (the default)."""
+        with pytest.raises(NotImplementedError, match="never sends email"):
             check_level(AccessLevel.SEND, AccessLevel.SEND, "send_message")
 
     def test_check_level_send_allowed_for_gcal(self):

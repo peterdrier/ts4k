@@ -1,0 +1,264 @@
+"""WhatsApp send guardrails (CLI-only, text-only, allowlisted, robot-prefixed).
+
+All mocked: the bridge's read tools via ``_call_tool`` and ``/api/send`` via
+``_post_send`` or an httpx MockTransport.  Nothing here touches a network.
+"""
+
+from __future__ import annotations
+
+import json
+
+import httpx
+import pytest
+
+from ts4k import commands, server
+from ts4k.adapters import wa_bridge_auth, whatsapp
+from ts4k.adapters.whatsapp import (
+    BOT_PREFIX,
+    MIN_OWN_MESSAGES,
+    WhatsAppAdapter,
+    WhatsAppAdapterConfig,
+)
+from ts4k.core.levels import AccessLevel, check_level
+from ts4k.state import sources
+
+JID = "34600123456@s.whatsapp.net"
+
+
+def _rows(chat_jid: str, own: int, theirs: int = 0) -> str:
+    rows = [{"id": f"m{i}", "chat_jid": chat_jid, "is_from_me": True} for i in range(own)]
+    rows += [{"id": f"t{i}", "chat_jid": chat_jid, "is_from_me": False} for i in range(theirs)]
+    return "\n".join(json.dumps(r) for r in rows)
+
+
+def _adapter(monkeypatch, history: dict[str, str] | None = None, level: str | None = "send"):
+    """Adapter with mocked read tools; returns (adapter, tool_calls, posts)."""
+    adapter = WhatsAppAdapter(WhatsAppAdapterConfig(level=level))
+    calls: list[tuple[str, dict]] = []
+    posts: list[dict] = []
+
+    async def fake_call_tool(name, arguments):
+        calls.append((name, arguments))
+        if name == "list_messages" and arguments.get("page", 0) == 0:
+            return (history or {}).get(arguments["chat_jid"], "")
+        return ""
+
+    async def fake_post(payload):
+        posts.append(payload)
+        return {"success": True, "message": "Message sent"}
+
+    monkeypatch.setattr(adapter, "_call_tool", fake_call_tool)
+    monkeypatch.setattr(adapter, "_post_send", fake_post)
+    return adapter, calls, posts
+
+
+# -- prefix -------------------------------------------------------------------
+
+
+async def test_prefix_is_always_applied(monkeypatch):
+    adapter, _, posts = _adapter(monkeypatch, {JID: _rows(JID, MIN_OWN_MESSAGES)})
+    await adapter.send_text(JID, "hello")
+    assert posts == [{"recipient": JID, "message": "\U0001F916 hello"}]
+    assert posts[0]["message"].startswith(BOT_PREFIX)
+
+
+async def test_prefix_is_not_doubled(monkeypatch):
+    adapter, _, posts = _adapter(monkeypatch, {JID: _rows(JID, MIN_OWN_MESSAGES)})
+    await adapter.send_text(JID, "\U0001F916 already")
+    assert posts[0]["message"] == "\U0001F916 already"
+
+
+async def test_leading_whitespace_cannot_dodge_the_prefix(monkeypatch):
+    adapter, _, posts = _adapter(monkeypatch, {JID: _rows(JID, MIN_OWN_MESSAGES)})
+    await adapter.send_text(JID, " \U0001F916 sneaky")
+    assert posts[0]["message"] == "\U0001F916  \U0001F916 sneaky"
+
+
+# -- text only ------------------------------------------------------------------
+
+
+async def test_media_is_rejected_before_anything_else(monkeypatch):
+    adapter, calls, posts = _adapter(monkeypatch, {JID: _rows(JID, 50)})
+    with pytest.raises(ValueError, match="text only"):
+        await adapter.send_text(JID, "hi", media_path="/root/store/messages.db")
+    assert calls == [] and posts == []
+
+
+async def test_wire_payload_carries_only_recipient_and_message(monkeypatch):
+    """The real _post_send: path /api/send, body exactly two keys."""
+    seen: list[httpx.Request] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        seen.append(request)
+        return httpx.Response(200, json={"success": True, "message": "ok"})
+
+    monkeypatch.setattr(
+        wa_bridge_auth, "bridge_client_factory",
+        lambda token: lambda: httpx.AsyncClient(transport=httpx.MockTransport(handler)),
+    )
+    adapter = WhatsAppAdapter(WhatsAppAdapterConfig(level="send"))
+    await adapter._post_send({"recipient": JID, "message": "\U0001F916 x"})
+    assert seen[0].url.path == "/api/send"
+    assert set(json.loads(seen[0].content)) == {"recipient", "message"}
+
+
+async def test_bridge_failure_raises(monkeypatch):
+    adapter, _, _ = _adapter(monkeypatch, {JID: _rows(JID, MIN_OWN_MESSAGES)})
+
+    async def failing_post(payload):
+        return {"success": False, "message": "Not connected to WhatsApp"}
+
+    monkeypatch.setattr(adapter, "_post_send", failing_post)
+    with pytest.raises(RuntimeError, match="Not connected"):
+        await adapter.send_text(JID, "hi")
+
+
+# -- level gate -------------------------------------------------------------------
+
+
+@pytest.mark.parametrize("level", [None, "readonly", "modify", "draft"])
+async def test_level_below_send_is_refused(monkeypatch, level):
+    adapter, calls, posts = _adapter(monkeypatch, {JID: _rows(JID, 50)}, level=level)
+    with pytest.raises(PermissionError, match="level='send'"):
+        await adapter.send_text(JID, "hi")
+    assert calls == [] and posts == []
+
+
+def test_send_level_allowed_for_whatsapp_only():
+    check_level(AccessLevel.SEND, AccessLevel.SEND, "send_text", provider="whatsapp")
+    for provider in ("gmail", "o365", None):
+        with pytest.raises(NotImplementedError, match="never sends email"):
+            check_level(AccessLevel.SEND, AccessLevel.SEND, "send", provider=provider)
+
+
+async def test_stdio_transport_cannot_send(monkeypatch):
+    adapter, _, posts = _adapter(monkeypatch, {JID: _rows(JID, 50)})
+    adapter._config.transport = "stdio"
+    with pytest.raises(RuntimeError, match="transport=http"):
+        await adapter.send_text(JID, "hi")
+    assert posts == []
+
+
+# -- recipient + allowlist ----------------------------------------------------------
+
+
+@pytest.mark.parametrize("to", [
+    "120363012345678901@g.us",
+    "status@broadcast",
+    "1234567890@broadcast",
+    "120363999999999999@newsletter",
+    "34600123456:12@s.whatsapp.net",
+    "34600123456@s.whatsapp.net.evil",
+])
+async def test_non_direct_jids_are_refused(monkeypatch, to):
+    adapter, calls, posts = _adapter(monkeypatch, {to: _rows(to, 50)})
+    with pytest.raises(ValueError, match="only 1-1 chats"):
+        await adapter.send_text(to, "hi")
+    assert calls == [] and posts == []
+
+
+@pytest.mark.parametrize("to", ["Alice", "mom", "#3", "", "٣٤٦٠٠١"])
+async def test_names_and_aliases_fail_closed(monkeypatch, to):
+    adapter, calls, posts = _adapter(monkeypatch, {JID: _rows(JID, 50)})
+    with pytest.raises(ValueError, match="not resolved"):
+        await adapter.send_text(to, "hi")
+    assert calls == [] and posts == []
+
+
+async def test_under_threshold_is_refused(monkeypatch):
+    adapter, _, posts = _adapter(monkeypatch, {JID: _rows(JID, MIN_OWN_MESSAGES - 1, theirs=10)})
+    with pytest.raises(PermissionError, match="allowlist"):
+        await adapter.send_text(JID, "hi")
+    assert posts == []
+
+
+async def test_a_stranger_messaging_often_does_not_qualify(monkeypatch):
+    adapter, _, posts = _adapter(monkeypatch, {JID: _rows(JID, 0, theirs=100)})
+    with pytest.raises(PermissionError, match="found 0"):
+        await adapter.send_text(JID, "hi")
+    assert posts == []
+
+
+async def test_threshold_met_is_allowed(monkeypatch):
+    adapter, calls, posts = _adapter(monkeypatch, {JID: _rows(JID, MIN_OWN_MESSAGES, theirs=3)})
+    result = await adapter.send_text(JID, "hi")
+    assert result["chat_jid"] == JID
+    assert len(posts) == 1
+    assert calls[0] == ("list_messages", {
+        "chat_jid": JID, "limit": whatsapp._ALLOWLIST_PAGE_SIZE, "page": 0,
+        "include_context": False,
+    })
+
+
+async def test_lid_chat_is_checked_and_sent_as_is(monkeypatch):
+    lid = "123456789012345@lid"
+    adapter, _, posts = _adapter(monkeypatch, {lid: _rows(lid, MIN_OWN_MESSAGES)})
+    await adapter.send_text(lid, "hi")
+    assert posts[0]["recipient"] == lid
+
+
+async def test_phone_resolves_to_the_exact_chat_checked(monkeypatch):
+    adapter, _, posts = _adapter(monkeypatch, {JID: _rows(JID, MIN_OWN_MESSAGES)})
+    await adapter.send_text("+34 600-123-456", "hi")
+    assert posts[0]["recipient"] == JID
+
+
+async def test_history_under_an_alias_jid_does_not_count(monkeypatch):
+    """Own messages in the LID chat do not qualify the phone-number JID."""
+    lid = "123456789012345@lid"
+    adapter, _, posts = _adapter(monkeypatch, {lid: _rows(lid, 50)})
+    with pytest.raises(PermissionError, match="found 0"):
+        await adapter.send_text(JID, "hi")
+    assert posts == []
+
+
+async def test_rows_from_another_chat_are_not_counted(monkeypatch):
+    adapter, _, posts = _adapter(monkeypatch, {JID: _rows("999@s.whatsapp.net", 50)})
+    with pytest.raises(PermissionError):
+        await adapter.send_text(JID, "hi")
+    assert posts == []
+
+
+async def test_own_messages_count_across_pages(monkeypatch):
+    adapter = WhatsAppAdapter(WhatsAppAdapterConfig(level="send"))
+    size = whatsapp._ALLOWLIST_PAGE_SIZE
+    pages = [_rows(JID, 2, theirs=size - 2), _rows(JID, MIN_OWN_MESSAGES - 2)]
+
+    async def fake_call_tool(name, arguments):
+        return pages[arguments["page"]]
+
+    monkeypatch.setattr(adapter, "_call_tool", fake_call_tool)
+    assert await adapter._own_message_count(JID) == MIN_OWN_MESSAGES
+
+
+# -- surface: CLI only ------------------------------------------------------------------
+
+
+async def test_send_is_whatsapp_only(ts4k_config):
+    sources.add("g", provider="gmail", level="send")
+    out = await commands.send_message("g", "hi", to="a@b.com")
+    assert out.startswith("Error: send is WhatsApp-only")
+
+
+async def test_send_command_output(ts4k_config, monkeypatch):
+    sources.add("w", provider="whatsapp", level="send")
+
+    async def noop(self):
+        return None
+
+    async def fake_send(self, to, body):
+        return {"id": "", "chat_jid": to}
+
+    monkeypatch.setattr(WhatsAppAdapter, "connect", noop)
+    monkeypatch.setattr(WhatsAppAdapter, "send_text", fake_send)
+    assert await commands.send_message("w", "hi", to=JID) == f"sent|w:{JID}|-"
+
+
+def test_mcp_server_exposes_no_send_tool():
+    names = set(server.mcp._tool_manager._tools)
+    assert not any("send" in n for n in names)
+
+
+async def test_mcp_admin_passthrough_refuses_send():
+    out = await server._run_cli_command(f"send -s w --to {JID} --body hi")
+    assert "not an admin command" in out
