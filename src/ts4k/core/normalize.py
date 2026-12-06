@@ -821,20 +821,20 @@ _MULTIPLE_NEWLINES_PATTERN = re.compile(r"\n{3,}")
 def _collapse_whitespace(text: str) -> str:
     """Collapse multiple blank lines, trailing spaces, normalize whitespace."""
     # ⚡ Bolt Optimization: Use module-level pre-compiled regex objects for ~1.5x speedup
+    # Fast-path: bypass regex entirely if target characters are absent.
 
     # Strip trailing whitespace from each line
-    text = _TRAILING_WS_PATTERN.sub("", text)
+    text = (
+        _TRAILING_WS_PATTERN.sub("", text)
+        if (" \n" in text or "\t\n" in text or text.endswith(" ") or text.endswith("\t"))
+        else text
+    )
 
     # Collapse 3+ consecutive newlines down to 2 (one blank line)
-    text = _MULTIPLE_NEWLINES_PATTERN.sub("\n\n", text)
+    text = _MULTIPLE_NEWLINES_PATTERN.sub("\n\n", text) if "\n\n\n" in text else text
 
-    # Remove leading blank lines
-    text = text.lstrip("\n")
-
-    # Remove trailing blank lines
-    text = text.rstrip("\n")
-
-    return text
+    # Remove leading and trailing blank lines
+    return text.strip("\n")
 
 
 # ---------------------------------------------------------------------------
