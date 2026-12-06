@@ -143,6 +143,22 @@ ts4k wn               # all sources
 
 Not sure which mailboxes are available? Run `ts4k src discover` after authenticating — it queries Microsoft Graph for your primary mailbox, aliases, and proxy addresses.
 
+## Upgrading a Source to Draft (create drafts and replies)
+
+Drafts need `Mail.ReadWrite` (plus `Mail.ReadWrite.Shared` for `mailbox=` sources). ts4k never sends.
+
+1. In the Azure app registration, add delegated `Mail.ReadWrite` and `Mail.ReadWrite.Shared` under **API permissions**. Neither needs admin consent, but a tenant that blocks user consent will need an admin to approve them once.
+2. `ts4k src add` replaces the whole entry, so run `ts4k src list` first and repeat `mailbox=` (and re-add any note):
+
+```bash
+ts4k src add o  o365 level=draft                        # own mailbox
+ts4k src add oh o365 mailbox=<oh-address> level=draft   # mailbox sources
+ts4k src add oy o365 mailbox=<oy-address> level=draft
+ts4k auth o        # device-code sign-in; approve the new permissions
+```
+
+All sources sharing one app registration share one token, so a single `ts4k auth` covers o, oh and oy. Then: `ts4k draft create -s oh --to a@b.com --subject S --body "text" [--reply-to REF]`.
+
 ## Troubleshooting
 
 **"AADSTS700016: Application not found"**

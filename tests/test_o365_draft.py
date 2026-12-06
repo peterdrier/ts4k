@@ -59,36 +59,34 @@ class TestNewDraft:
 
 class TestReplyDraft:
     @pytest.mark.asyncio
-    async def test_reply_includes_conversation_id(self, o365_draft):
-        # Mock GET for original message
-        o365_draft._client.get = AsyncMock(
-            return_value=_mock_response({
-                "id": "AAMkOrig",
-                "conversationId": "convABC",
-                "subject": "Budget review",
-                "from": {
-                    "emailAddress": {"name": "Alice", "address": "alice@example.com"}
-                },
-                "receivedDateTime": "2026-03-10T09:00:00Z",
-                "body": {"contentType": "text", "content": "Please review the budget."},
-                "internetMessageId": "<orig@outlook.com>",
-            })
-        )
-        # Mock POST for draft creation
+    async def test_reply_uses_create_reply(self, o365_draft):
         o365_draft._client.post = AsyncMock(
-            return_value=_mock_response({
-                "id": "AAMkDraft456",
-                "conversationId": "convABC",
-            })
+            return_value=_mock_response({"id": "AAMkDraft456", "conversationId": "convABC"})
         )
         result = await o365_draft.create_draft(
             to="alice@example.com",
             subject="Re: Budget review",
-            body="Looks good.",
+            body="Looks good & done.\nThanks",
             reply_to_message_id="o:AAMkOrig",
         )
-        assert result["status"] == "draft_created"
+        assert result == {"id": "o:AAMkDraft456", "status": "draft_created"}
+        o365_draft._client.post.assert_awaited_once()
         call_args = o365_draft._client.post.call_args
+        assert call_args[0][0].endswith("/messages/AAMkOrig/createReply")
         payload = call_args[1]["json"]
-        assert payload["conversationId"] == "convABC"
-        assert "Please review the budget." in payload["body"]["content"]
+        assert "conversationId" not in payload.get("message", {})
+        assert payload["message"]["toRecipients"][0]["emailAddress"]["address"] == "alice@example.com"
+        assert payload["comment"] == "Looks good &amp; done.<br>Thanks"
+
+    @pytest.mark.asyncio
+    async def test_reply_respects_mailbox_base_url(self):
+        adapter = O365Adapter(
+            O365AdapterConfig(client_id="test-id", level="draft", mailbox="help@example.com"),
+            prefix="oh",
+        )
+        adapter._client = AsyncMock(spec=httpx.AsyncClient)
+        adapter._client.post = AsyncMock(return_value=_mock_response({"id": "D1"}))
+        await adapter.create_draft(
+            to="a@b.com", subject="x", body="y", reply_to_message_id="oh:M1",
+        )
+        assert adapter._client.post.call_args[0][0] == "/users/help@example.com/messages/M1/createReply"
