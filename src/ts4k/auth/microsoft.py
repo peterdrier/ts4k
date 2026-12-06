@@ -10,6 +10,7 @@ headless servers, WSL, and SSH sessions.
 from __future__ import annotations
 
 import logging
+import re
 import sys
 from pathlib import Path
 
@@ -117,11 +118,15 @@ def get_credentials(
         # Pick the account matching the requested username, or fall back
         # to the first account if no username was specified.
         account = _find_account(accounts, username)
-        result = app.acquire_token_silent(scopes, account=account)
+        result = app.acquire_token_silent_with_error(scopes, account=account)
         if result and "access_token" in result:
             _persist_cache(cache, cache_file)
             logger.debug("Token acquired silently for %s", account.get("username", "?"))
             return result
+        logger.warning(
+            "Silent token acquisition failed (%s); falling back to device flow",
+            _silent_failure_reason(result),
+        )
 
     # Fall back to device code flow.
     flow = app.initiate_device_flow(scopes=scopes)
@@ -142,6 +147,28 @@ def get_credentials(
     _persist_cache(cache, cache_file)
     logger.info("Authenticated via device code flow, token cached at %s", cache_file)
     return result
+
+
+_AADSTS_RE = re.compile(r"AADSTS\d+")
+
+
+def _silent_failure_reason(result: dict | None) -> str:
+    """Short, token-free reason from a failed silent-acquisition result.
+
+    Keeps the AADSTS code plus the first sentence of the description; drops
+    the Trace ID / Correlation ID / Timestamp lines MSAL appends.
+    """
+    if not isinstance(result, dict):
+        return "no refresh token in cache"
+    desc = str(result.get("error_description") or "")
+    desc = re.split(r"\s*(?:\r?\n|Trace ID:|Correlation ID:|Timestamp:)", desc, maxsplit=1)[0].strip()
+    code = _AADSTS_RE.search(desc)
+    if code:
+        rest = desc.replace(code.group(0), "", 1).lstrip(" :-")
+        desc = f"{code.group(0)} {rest}".strip()
+    if not desc:
+        desc = str(result.get("error") or "unknown error")
+    return desc
 
 
 def _find_account(accounts: list[dict], username: str | None) -> dict:
@@ -206,7 +233,7 @@ def validate_token(
             )
 
         account = _find_account(accounts, username)
-        result = app.acquire_token_silent(scopes, account=account)
+        result = app.acquire_token_silent_with_error(scopes, account=account)
 
         if result and "access_token" in result:
             _persist_cache(cache, cache_file)
@@ -219,14 +246,11 @@ def validate_token(
                 detail="valid",
             )
 
-        error_desc = ""
-        if isinstance(result, dict):
-            error_desc = result.get("error_description", "")
         return TokenHealth(
             status="auth",
             expiry=None,
             scopes=scopes,
-            detail=f"silent acquisition failed: {error_desc}".strip(),
+            detail=f"silent acquisition failed: {_silent_failure_reason(result)}",
         )
     except Exception as exc:
         return TokenHealth(
