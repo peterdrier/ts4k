@@ -123,7 +123,8 @@ def _make_adapter(
                 cmd = cmd.split()
             return WhatsAppAdapter(
                 WhatsAppAdapterConfig(
-                    transport="stdio", server_command=cmd, server_cwd=cwd
+                    transport="stdio", server_command=cmd, server_cwd=cwd,
+                    level=cfg.get("level"),
                 ),
                 prefix=prefix,
             )
@@ -133,6 +134,7 @@ def _make_adapter(
                 bridge_url=cfg.get("bridge_url") or wa_bridge_auth.DEFAULT_BRIDGE_URL,
                 bridge_token=cfg.get("bridge_token"),
                 bridge_token_file=cfg.get("bridge_token_file"),
+                level=cfg.get("level"),
             ),
             prefix=prefix,
         )
@@ -2607,6 +2609,44 @@ async def create_draft(
         return f"Error creating draft: {e}"
 
 
+# ---------------------------------------------------------------------------
+# Send (WhatsApp only, CLI only — never exposed as an MCP tool)
+# ---------------------------------------------------------------------------
+
+
+async def send_message(
+    source: str,
+    body: str,
+    to: str | None = None,
+    reply_to: str | None = None,
+    ref_table: RefTable | None = None,
+) -> str:
+    """Send a WhatsApp text message.  Guardrails live in the adapter."""
+    cfg = sources.get(source)
+    if not cfg or cfg.get("provider") != "whatsapp":
+        return f"Error: send is WhatsApp-only; {source!r} is not a WhatsApp source"
+    if bool(to) == bool(reply_to):
+        return "Error: give exactly one of --to or --reply-to"
+
+    adapter = _make_adapter(source, cfg)
+    if not adapter:
+        return f"Error: failed to create adapter for {source!r}"
+
+    try:
+        async with adapter:
+            if reply_to:
+                msg = await adapter.read_message(_resolve_ref(reply_to, ref_table))
+                to = msg.get("chat_jid", "")
+                if not to:
+                    return f"Error: could not resolve the chat for {reply_to!r}"
+            result = await adapter.send_text(to, body)
+        return f"sent|{source}:{result['chat_jid']}|{result['id'] or '-'}"
+    except (PermissionError, ValueError, NotImplementedError) as e:
+        return f"Error: {e}"
+    except Exception as e:
+        return f"Error sending message: {e}"
+
+
 def llm_help() -> str:
     """Return context-aware, agent-optimized help reference.
 
@@ -2902,6 +2942,7 @@ def skill_reference(level: str = "basic") -> str:
         "overview [--source S] [--contact C] [--period P]|Cache summary\n"
         "manage ACTION ID [-k KEY] [--label L] [--folder F] [--thread] [--dry-run]|Manage mailbox (requires level=modify; --thread acts on the whole Gmail thread)\n"
         "draft create -s S --to ADDR --subject SUBJ --body TEXT [--reply-to ID]|Create draft (requires level=draft)\n"
+        "send -s S --to JID/PHONE --body TEXT|WhatsApp text (level=send), auto-prefixed \U0001F916, only 1-1 chats where you sent 5+ msgs. --reply-to REF replaces --to\n"
         "cal [today|tomorrow|week] [-s SOURCE]|Calendar events (default: today)\n"
         "cal next [N] [-s SOURCE]|Next N events (default 10)\n"
         "cal range --from DATE --to DATE [-s SOURCE]|Events in date range\n"

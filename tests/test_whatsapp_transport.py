@@ -210,10 +210,11 @@ def test_a_genuine_cancellation_stays_a_cancellation():
 
 
 def test_the_adapter_has_no_send_path():
-    """Read + tool-use + send is the trifecta; the third leg stays absent.
+    """Read + tool-use + send is the trifecta; the bridge's send tools stay absent.
 
     The bridge's MCP surface excludes the send tools and enforces that on its
-    own side.  This asserts ts4k does not reintroduce them from here.
+    own side.  This asserts ts4k does not reintroduce them from here.  The one
+    send path is the guarded, CLI-only send_text (tests/test_whatsapp_send.py).
     """
     forbidden = ("send_message", "send_file", "send_audio_message", "send")
     source = (whatsapp.__file__ and open(whatsapp.__file__).read()) or ""

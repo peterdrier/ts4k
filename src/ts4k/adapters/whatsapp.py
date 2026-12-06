@@ -27,11 +27,13 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
+import re
 from contextlib import AsyncExitStack
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from typing import Any
 
+import httpx
 from mcp import ClientSession
 from mcp.client.stdio import StdioServerParameters, stdio_client
 from mcp.client.streamable_http import streamablehttp_client
@@ -66,6 +68,60 @@ class WhatsAppAdapterConfig:
     server_command: list[str] = field(default_factory=lambda: ["uv", "run", "main.py"])
     server_cwd: str | None = None
     server_env: dict[str, str] | None = None
+
+    # Access level; level=send enables send_text (see "Sending" below).
+    level: str | None = None
+
+
+# ---------------------------------------------------------------------------
+# Sending — guardrails
+# ---------------------------------------------------------------------------
+#
+# Read access + tool use + an outbound path is the "lethal trifecta": an agent
+# steered by a message it reads could mail the archive out.  The bridge keeps
+# send off its MCP surface for that reason, and ts4k keeps it off its own MCP
+# server.  The one send path is send_text, CLI-only, and it fails closed:
+# text only, level=send, 1-1 chats only, and only to chats where the user has
+# personally sent at least MIN_OWN_MESSAGES messages.  Every message carries
+# BOT_PREFIX so the recipient can tell it was not typed by the user.
+
+BOT_PREFIX = "\U0001F916 "  # robot face + space
+MIN_OWN_MESSAGES = 5
+_ALLOWLIST_PAGE_SIZE = 200
+_ALLOWLIST_MAX_PAGES = 10
+
+# 1-1 chats only: a phone-number JID or a LID.  Groups (@g.us), broadcast
+# lists, status@broadcast, newsletters and device-qualified JIDs all fail.
+_DIRECT_JID = re.compile(r"[0-9]{5,20}@(?:s\.whatsapp\.net|lid)")
+
+
+def recipient_jid(to: str) -> str:
+    """Normalize *to* (a 1-1 JID or a phone number) to the exact JID sent to.
+
+    Anything else — names, aliases, group or broadcast JIDs — raises
+    ValueError.  Names are never resolved: the allowlist check has to run on
+    the exact chat that will receive the message.
+    """
+    raw = to.strip()
+    if "@" in raw:
+        if _DIRECT_JID.fullmatch(raw):
+            return raw
+        raise ValueError(
+            f"refusing to send to {to!r}: only 1-1 chats "
+            "(<digits>@s.whatsapp.net or <digits>@lid) are allowed"
+        )
+    digits = re.sub(r"[\s\-().]", "", raw).removeprefix("+")
+    if re.fullmatch(r"[0-9]{5,20}", digits):
+        return f"{digits}@s.whatsapp.net"
+    raise ValueError(
+        f"refusing to send to {to!r}: give a phone number or a 1-1 chat JID "
+        "(names and aliases are not resolved)"
+    )
+
+
+def with_bot_prefix(text: str) -> str:
+    """Prepend BOT_PREFIX unless *text* already starts with the robot emoji."""
+    return text if text.startswith(BOT_PREFIX[0]) else BOT_PREFIX + text
 
 
 # ---------------------------------------------------------------------------
@@ -486,6 +542,76 @@ class WhatsAppAdapter(BaseAdapter):
             "file_path": data.get("file_path"),
             "message": data.get("message", ""),
         }
+
+    async def send_text(self, to: str, body: str, media_path: str | None = None) -> dict:
+        """Send a text message via the bridge's POST /api/send (CLI only).
+
+        Guardrails, all fail-closed — see "Sending — guardrails" above.
+        Returns ``{"id", "chat_jid"}``; ``id`` is ``""`` when the bridge does
+        not report one.
+        """
+        if media_path is not None:
+            raise ValueError("WhatsApp send is text only; media is never sent")
+        from ts4k.core.levels import AccessLevel, check_level, parse_level
+        check_level(parse_level(self._config.level), AccessLevel.SEND,
+                    "send_text", provider="whatsapp")
+        if self._config.transport != "http":
+            raise RuntimeError("WhatsApp send requires transport=http (the bridge API)")
+        if not body.strip():
+            raise ValueError("refusing to send an empty message")
+
+        jid = recipient_jid(to)
+        own = await self._own_message_count(jid)
+        if own < MIN_OWN_MESSAGES:
+            raise PermissionError(
+                f"refusing to send to {jid}: not on the allowlist (1-1 chats where "
+                f"you have sent at least {MIN_OWN_MESSAGES} messages yourself; "
+                f"found {own}). Use the exact chat JID from listings."
+            )
+
+        data = await self._post_send({"recipient": jid, "message": with_bot_prefix(body)})
+        if not data.get("success"):
+            raise RuntimeError(f"bridge refused send: {data.get('message') or '(no details)'}")
+        msg_id = data.get("id")
+        return {"id": f"{self._prefix}:{msg_id}" if msg_id else "", "chat_jid": jid}
+
+    async def _own_message_count(self, chat_jid: str) -> int:
+        """Count messages the user sent in exactly *chat_jid*, stopping at the threshold."""
+        own = 0
+        for page in range(_ALLOWLIST_MAX_PAGES):
+            text = await self._call_tool("list_messages", {
+                "chat_jid": chat_jid,
+                "limit": _ALLOWLIST_PAGE_SIZE,
+                "page": page,
+                "include_context": False,
+            })
+            items = _parse_ndjson(text)
+            own += sum(1 for m in items
+                       if m.get("chat_jid") == chat_jid and m.get("is_from_me") is True)
+            if own >= MIN_OWN_MESSAGES or len(items) < _ALLOWLIST_PAGE_SIZE:
+                break
+        return own
+
+    async def _post_send(self, payload: dict[str, str]) -> dict:
+        """POST *payload* to /api/send behind the bridge's HMAC challenge."""
+        url = httpx.URL(wa_bridge_auth.pin_loopback(self._config.bridge_url)).join("/api/send")
+        token = wa_bridge_auth.resolve_bridge_token(
+            self._config.bridge_token, self._config.bridge_token_file
+        )
+        async with wa_bridge_auth.bridge_client_factory(token)() as client:
+            resp = await client.post(url, json=payload)
+        if resp.status_code == 401:
+            raise RuntimeError(
+                f"WhatsApp bridge at {url} rejected our key (HTTP 401). Set "
+                "bridge_token or bridge_token_file on the source."
+            )
+        try:
+            data = resp.json()
+        except ValueError:
+            data = None
+        if not isinstance(data, dict):
+            raise RuntimeError(f"bridge answered HTTP {resp.status_code}: {resp.text[:200]}")
+        return data
 
     def _strip_prefix(self, prefixed_id: str) -> str:
         if prefixed_id.startswith(f"{self.source_prefix}:"):

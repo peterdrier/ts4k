@@ -8,11 +8,11 @@ Levels are cumulative — each level includes all capabilities of lower levels:
   readonly (default) — read messages, list, search
   modify             — readonly + archive, label, mark read/unread, trash
   draft              — modify + create draft messages
-  send               — draft + send messages (INTENTIONALLY NOT IMPLEMENTED)
+  send               — draft + send (calendar invites; WhatsApp text only)
 
-The send level is defined to complete the permission model and reserve
-the OAuth scope mapping, but ts4k does not implement any send capability.
-This is by design — ts4k is the data layer, not the action layer.
+Email send is intentionally not implemented — ts4k never sends email.
+WhatsApp send is the one messaging exception: CLI-only, text-only,
+allowlisted and robot-prefixed (see ts4k.adapters.whatsapp).
 """
 
 from __future__ import annotations
@@ -25,7 +25,7 @@ class AccessLevel(IntEnum):
     READONLY = 0
     MODIFY = 1
     DRAFT = 2
-    SEND = 3  # Defined but NOT IMPLEMENTED. ts4k never sends messages.
+    SEND = 3  # Calendar + WhatsApp only. ts4k never sends email.
 
 
 def parse_level(value: str | None) -> AccessLevel:
@@ -39,15 +39,16 @@ def check_level(current: AccessLevel, required: AccessLevel, operation: str,
                 *, provider: str | None = None) -> None:
     """Raise PermissionError if current level is below required.
 
-    SEND level is blocked for messaging providers (ts4k never sends messages)
-    but permitted for calendar providers (invites are a normal workflow).
+    SEND level is blocked for email (ts4k never sends email) but permitted
+    for calendar providers (invites are a normal workflow) and for WhatsApp,
+    whose adapter enforces its own guardrails (text only, allowlist, prefix).
     """
     if required >= AccessLevel.SEND:
-        if provider not in ("gcal", "o365cal", "caldav"):
+        if provider not in ("gcal", "o365cal", "caldav", "whatsapp"):
             raise NotImplementedError(
                 f"Operation '{operation}' requires level 'send', which is "
-                "intentionally not implemented for messaging. "
-                "ts4k never sends messages."
+                "intentionally not implemented for email. "
+                "ts4k never sends email."
             )
     if current < required:
         raise PermissionError(
