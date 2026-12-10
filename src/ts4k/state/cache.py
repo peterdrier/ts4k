@@ -102,6 +102,11 @@ CREATE INDEX IF NOT EXISTS ix_messages_thread ON messages(thread_id);
 CREATE INDEX IF NOT EXISTS ix_messages_sender ON messages(sender);
 CREATE INDEX IF NOT EXISTS ix_messages_schema ON messages(schema_version);
 CREATE INDEX IF NOT EXISTS ix_messages_date ON messages(date_utc);
+-- Covering indexes so overview aggregates never touch the wide rows.
+CREATE INDEX IF NOT EXISTS ix_messages_by_sender
+    ON messages(source, sender, schema_version, mailbox, date_utc);
+CREATE INDEX IF NOT EXISTS ix_messages_by_thread
+    ON messages(source, thread_id, schema_version, mailbox, date_utc);
 CREATE TABLE IF NOT EXISTS bodies (
     msg_id TEXT PRIMARY KEY,
     body TEXT NOT NULL
@@ -214,6 +219,7 @@ def _open(path: Path) -> sqlite3.Connection:
     conn = sqlite3.connect(path, timeout=_BUSY_TIMEOUT_S, isolation_level=None)
     conn.execute(f"PRAGMA busy_timeout = {int(_BUSY_TIMEOUT_S * 1000)}")
     conn.execute("PRAGMA synchronous = NORMAL")
+    conn.execute("PRAGMA cache_size = -32768")  # 32 MB page cache, on demand
     conn.create_function("pylower", 1, _pylower, deterministic=True)
     return conn
 
@@ -822,18 +828,33 @@ def thread_counts(
     start: str | None = None,
     end: str | None = None,
     mailboxes: dict[str, str] | None = None,
-) -> list[dict[str, Any]]:
-    """Message count per thread, with the subject of its first-cached message."""
+    top: int | None = None,
+) -> tuple[int, list[dict[str, Any]]]:
+    """Count messages per thread.
+
+    Returns ``(distinct_threads, rows)`` where *rows* are the *top* threads
+    by count (ties keep first-cached order) as ``{"id", "subject", "count"}``;
+    the subject is taken from each thread's first-cached message.
+    """
     where, params = _overview_where(source, start, end, mailboxes, None)
-    # The bare ``subject`` column takes its value from the MIN(id) row.
     sql = (
-        "SELECT m.thread_id, m.subject, MIN(m.id), COUNT(*) FROM messages m"
+        "SELECT m.thread_id, MIN(m.id), COUNT(*) FROM messages m"
         f"{where} AND m.thread_id IS NOT NULL AND m.thread_id != '' "
-        "GROUP BY m.thread_id ORDER BY MIN(m.id)"
+        "GROUP BY m.thread_id"
     )
     with _connect() as conn:
-        rows = conn.execute(sql, params).fetchall()
-    return [{"id": r[0], "subject": r[1], "count": r[3]} for r in rows]
+        groups = conn.execute(sql, params).fetchall()
+        groups.sort(key=lambda g: g[1])
+        ranked = sorted(groups, key=lambda g: g[2], reverse=True)[:top]
+        subjects = dict(conn.execute(
+            "SELECT id, subject FROM messages WHERE id IN "
+            f"({', '.join('?' for _ in ranked)})",
+            [g[1] for g in ranked],
+        ).fetchall()) if ranked else {}
+    return len(groups), [
+        {"id": tid, "subject": subjects.get(first, ""), "count": n}
+        for tid, first, n in ranked
+    ]
 
 
 def _db_bytes() -> int:

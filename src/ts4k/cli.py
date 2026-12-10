@@ -37,7 +37,7 @@ from pathlib import Path
 from typing import Any
 from urllib.parse import urlsplit
 
-from ts4k import commands, state
+from ts4k import commands, offline, state
 from ts4k.adapters.o365 import O365Adapter, O365AdapterConfig
 from ts4k.state import sources
 from ts4k.state.refs import RefTable
@@ -193,7 +193,8 @@ async def _cmd_list(args: argparse.Namespace) -> None:
     refs = RefTable()
     refs.load(_refs_path(key))
     threads = getattr(args, "threads", False)
-    result = await commands.list_messages(
+    list_fn = offline.list_offline if getattr(args, "offline", False) else commands.list_messages
+    result = await list_fn(
         source=getattr(args, "source", None),
         query=getattr(args, "query", None),
         count=getattr(args, "count", 20) or 20,
@@ -241,7 +242,7 @@ def _cmd_help(args: argparse.Namespace) -> None:
     print("  contacts link|unlink|find|list|sync         Manage contacts              [c]")
     print("  filter show|add-*|rm-*|reset                Manage filters               [f]")
     print("  preload --source S [--query Q] [--bg]       Paginate history into cache")
-    print("  cache stats|clear [--source S] [--stale]    Manage message cache")
+    print("  cache stats|clear|prune [-s S] [--stale]    Manage message cache")
     print("  auth [source|provider]                       Authenticate or validate tokens")
     print("  skill                                       Agent-oriented command reference")
     print()
@@ -833,6 +834,9 @@ def _cmd_overview(args: argparse.Namespace) -> None:
 
 def _cmd_cache(args: argparse.Namespace) -> None:
     action = getattr(args, "action", None)
+    if action == "prune":
+        print(offline.cache_prune(args.max_age_days, args.max_bytes))
+        return
     source = getattr(args, "source", None)
     stale = getattr(args, "stale", False)
     print(commands.manage_cache(action=action, source=source, stale=stale))
@@ -1625,7 +1629,8 @@ def _build_parser() -> argparse.ArgumentParser:
             "  ts4k l -q invoice -s g -n 10             # Gmail search, 10 results\n"
             "  ts4k l --since 6h -s g -k work           # last 6h Gmail, refs under 'work'\n"
             "  ts4k l --since 2d --threads              # one row per thread\n"
-            "  ts4k l -q 'subject:urgent' -f json       # query, JSON output"
+            "  ts4k l -q 'subject:urgent' -f json       # query, JSON output\n"
+            "  ts4k l -q invoice --offline              # search cache, no API calls"
         ),
         formatter_class=argparse.RawDescriptionHelpFormatter,
     )
@@ -1637,6 +1642,7 @@ def _build_parser() -> argparse.ArgumentParser:
     ls.add_argument("--domain", help="Filter by sender domain (e.g. example.com)")
     ls.add_argument("--key", "-k", help="Accumulate refs under a key (use with get -k KEY N)")
     ls.add_argument("--threads", action="store_true", help="One row per thread (refs resolve to threads)")
+    ls.add_argument("--offline", action="store_true", help="Full-text search the local cache only (no API calls)")
     _add_common_args(ls)
     ls.set_defaults(func=_cmd_list)
 
@@ -1864,7 +1870,8 @@ def _build_parser() -> argparse.ArgumentParser:
             "  ts4k cache stats                 # show cache size/counts\n"
             "  ts4k cache clear                 # clear entire cache\n"
             "  ts4k cache clear -s g            # clear Gmail cache only\n"
-            "  ts4k cache clear --stale         # clear old-schema entries"
+            "  ts4k cache clear --stale         # clear old-schema entries\n"
+            "  ts4k cache prune --max-age-days 365"
         ),
         formatter_class=argparse.RawDescriptionHelpFormatter,
     )
@@ -1873,6 +1880,9 @@ def _build_parser() -> argparse.ArgumentParser:
     ca_clear = ca_sub.add_parser("clear", help="Clear cached messages")
     ca_clear.add_argument("--source", "-s", help="Clear only this source (e.g. g, o)")
     ca_clear.add_argument("--stale", action="store_true", help="Only clear stale (old schema) entries")
+    ca_prune = ca_sub.add_parser("prune", help="Drop old messages and/or cap cache size")
+    ca_prune.add_argument("--max-age-days", type=int, help="Drop messages dated more than N days ago")
+    ca_prune.add_argument("--max-bytes", type=int, help="Keep only the newest messages fitting in N bytes")
     ca.set_defaults(func=_cmd_cache)
 
     # --- manage / m ---

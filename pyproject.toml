@@ -62,5 +62,6 @@ testpaths = ["tests"]
 asyncio_mode = "auto"
 markers = [
     "integration: requires a running upstream MCP server (deselected by default)",
+    "benchmark: timing assertions on a synthetic 50k-message cache (runs by default)",
 ]
 addopts = "-m 'not integration'"
