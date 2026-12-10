@@ -16,6 +16,8 @@ import os
 from pathlib import Path
 from urllib.parse import urlsplit
 
+from ts4k.state._io import write_secret_atomic
+
 ICLOUD_CALDAV_URL = "https://caldav.icloud.com"
 ICLOUD_CARDDAV_URL = "https://contacts.icloud.com"
 
@@ -65,17 +67,14 @@ def save_credentials(
     config_dir: Path | None = None,
 ) -> Path:
     path = credentials_path(email, config_dir)
-    path.parent.mkdir(parents=True, exist_ok=True)
     payload = json.dumps(
         {"username": username, "app_password": app_password, "server_url": server_url},
         indent=2,
     )
-    # Create 0600 up front (and tighten an existing file) so the password is
-    # never on disk under looser permissions, not even briefly.
-    fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
-    os.fchmod(fd, 0o600)
-    with os.fdopen(fd, "w") as f:
-        f.write(payload)
+    # Created 0600 up front and swapped in atomically (replacing any looser
+    # pre-existing file), so the password is never on disk under looser
+    # permissions, not even briefly — and never half-written.
+    write_secret_atomic(path, payload)
     return path
 
 
