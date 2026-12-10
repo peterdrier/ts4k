@@ -15,7 +15,6 @@ from ts4k.commands.messages import _normalize_message, _since_to_gmail_query
 from ts4k.commands.registry import (
     _CACHEABLE_PROVIDERS,
     _NON_MESSAGE_PROVIDERS,
-    _current_mailboxes,
     _ensure_sources,
     _mailbox_identity,
     _make_adapter,
@@ -25,7 +24,6 @@ from ts4k.commands.registry import (
 from ts4k.core.format import (
     estimate_size,
     format_mailbox_stats,
-    format_overview,
 )
 from ts4k.state import batch, cache, contacts, filters, meters, sources, stats
 
@@ -903,44 +901,6 @@ def overview(
     - Source drill-down (--source g): top senders, top threads
     - Contact drill-down (--contact alice): messages across sources, quarterly breakdown
     """
-    # Load all cached headers, dropping entries from mailboxes their
-    # prefix no longer points at (ts4k#87).
-    headers = cache.list_headers(
-        source=source if source and not contact else None,
-        mailboxes=_current_mailboxes(),
-    )
+    from ts4k import offline  # SQL-aggregated over the cache (sprint 1B)
 
-    # Period filter
-    if period:
-        start, end = _parse_period(period)
-        headers = [
-            h for h in headers
-            if h.get("date", "") >= start and h.get("date", "") < end
-        ]
-
-    # Contact filter
-    if contact:
-        headers = _filter_by_contact(headers, contact)
-        if source:
-            headers = [h for h in headers if h.get("source") == source]
-
-    if not headers:
-        if contact:
-            return f"No cached messages for contact {contact!r}."
-        if source:
-            return f"No cached messages for source {source!r}."
-        # An HTTP-only setup (#31) has no cached messages — it polls live —
-        # but still has meter snapshots to show; only bail out to the
-        # cache-empty message when there's truly nothing to display.
-        if not _live_meters(_ensure_sources()):
-            return "Cache is empty. Run: ts4k preload --source <prefix>"
-
-    # Build the appropriate view
-    if contact:
-        data = _build_contact_view(headers, contact, top)
-    elif source:
-        data = _build_source_view(headers, source, top)
-    else:
-        data = _build_top_view(headers, top)
-
-    return format_overview(data, fmt=fmt)
+    return offline.overview(source=source, contact=contact, period=period, fmt=fmt, top=top)

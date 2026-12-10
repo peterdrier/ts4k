@@ -31,7 +31,7 @@ def _cmd_help(args: argparse.Namespace) -> None:
     print("  contacts link|unlink|find|list|sync         Manage contacts              [c]")
     print("  filter show|add-*|rm-*|reset                Manage filters               [f]")
     print("  preload --source S [--query Q] [--bg]       Paginate history into cache")
-    print("  cache stats|clear [--source S] [--stale]    Manage message cache")
+    print("  cache stats|clear|prune [-s S] [--stale]    Manage message cache")
     print("  auth [source|provider]                       Authenticate or validate tokens")
     print("  skill                                       Agent-oriented command reference")
     print()

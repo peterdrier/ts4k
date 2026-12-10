@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import argparse
 
-from ts4k import commands
+from ts4k import commands, offline
 from ts4k.cli.common import _refs_path
 from ts4k.state.refs import RefTable
 
@@ -29,6 +29,9 @@ async def _cmd_contacts_sync(args: argparse.Namespace) -> None:
 
 def _cmd_cache(args: argparse.Namespace) -> None:
     action = getattr(args, "action", None)
+    if action == "prune":
+        print(offline.cache_prune(args.max_age_days, args.max_bytes))
+        return
     source = getattr(args, "source", None)
     stale = getattr(args, "stale", False)
     print(commands.manage_cache(action=action, source=source, stale=stale))

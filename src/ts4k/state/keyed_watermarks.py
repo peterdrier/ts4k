@@ -53,12 +53,12 @@ def get(key: str, source: str) -> str | None:
 def update(key: str, timestamps: dict[str, str]) -> None:
     """Merge *timestamps* into *key*'s watermark file."""
     from ts4k.state._io import safe_write_json
+    from ts4k.state._lock import file_lock
 
-    data = _load(key)
-    data.update(timestamps)
-    d = _wm_dir()
-    d.mkdir(parents=True, exist_ok=True)
-    safe_write_json(_key_file(key), data)
+    with file_lock(_key_file(key)):
+        data = _load(key)
+        data.update(timestamps)
+        safe_write_json(_key_file(key), data)
 
 
 def list_keys() -> list[str]:

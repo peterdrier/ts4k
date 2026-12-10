@@ -472,23 +472,14 @@ async def _run_cli_command(cmd: str) -> str:
 
 
 def _apply_context(context: str) -> None:
-    """Scope watermarks and stats to a context subdirectory.
+    """Scope watermarks (plain and keyed) and stats to a context subdirectory.
 
-    Sources, contacts, and filters remain in the global config dir.
+    Sources, contacts, filters and the cache remain in the global config dir.
     """
     from ts4k import state
-    from ts4k.state import stats as stats_mod
-    from ts4k.state import watermarks as wm_mod
 
     base = state.get_config_dir().path
-    ctx_dir = base / "contexts" / context
-
-    # Patch the module-level config dir and derived file paths
-    wm_mod._CONFIG_DIR = ctx_dir
-    wm_mod._WM_FILE = ctx_dir / "watermarks.json"
-
-    stats_mod._CONFIG_DIR = ctx_dir
-    stats_mod._STATS_FILE = ctx_dir / "stats.json"
+    state.StateContext(base / "contexts" / context).apply(state.CONTEXT_SCOPED)
 
 
 # ---------------------------------------------------------------------------

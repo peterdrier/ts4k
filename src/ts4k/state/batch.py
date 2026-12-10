@@ -35,6 +35,8 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
+from ts4k.state._lock import locked
+
 _CONFIG_DIR = Path(os.environ.get("TS4K_CONFIG_DIR", "~/.config/ts4k")).expanduser()
 _BATCH_FILE = _CONFIG_DIR / "batch.json"
 
@@ -72,14 +74,20 @@ def _now_iso() -> str:
 # ---------------------------------------------------------------------------
 
 
+@locked(lambda: _BATCH_FILE)
 def create_job(source: str, query: str) -> str:
     """Create a new preload job and return its ID.
 
     The job starts with status ``"in_progress"`` and zero pages fetched.
     """
-    job_id = f"job-{int(time.time())}"
-    now = _now_iso()
     data = _load()
+    # Two jobs created in the same second must not overwrite each other.
+    job_id = base = f"job-{int(time.time())}"
+    n = 1
+    while job_id in data["jobs"]:
+        n += 1
+        job_id = f"{base}-{n}"
+    now = _now_iso()
     data["jobs"][job_id] = {
         "source": source,
         "query": query,
@@ -95,6 +103,7 @@ def create_job(source: str, query: str) -> str:
     return job_id
 
 
+@locked(lambda: _BATCH_FILE)
 def update_job(job_id: str, **fields: Any) -> None:
     """Update one or more fields on an existing job and checkpoint to disk.
 
@@ -164,6 +173,7 @@ def kill_job(job_id: str) -> bool:
         return False
 
 
+@locked(lambda: _BATCH_FILE)
 def delete_job(job_id: str) -> bool:
     """Delete a job.  Returns ``True`` if it existed."""
     data = _load()

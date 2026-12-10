@@ -328,17 +328,17 @@ class TestCacheBatch:
         assert has("g:b")
 
     def test_writes_index_once(self, monkeypatch):
-        """Batch should call _save_index exactly once on exit."""
+        """Batch should write headers exactly once (one transaction) on exit."""
         import ts4k.state.cache as mod
         call_count = 0
-        original = mod._save_index
+        original = mod._write_headers
 
         def counting_save(data):
             nonlocal call_count
             call_count += 1
             original(data)
 
-        monkeypatch.setattr(mod, "_save_index", counting_save)
+        monkeypatch.setattr(mod, "_write_headers", counting_save)
 
         with CacheBatch() as cb:
             cb.store_header("g:a", _gmail_msg("a"), provider=GMAIL)
@@ -361,14 +361,14 @@ class TestCacheBatch:
     def test_explicit_flush(self, monkeypatch):
         import ts4k.state.cache as mod
         call_count = 0
-        original = mod._save_index
+        original = mod._write_headers
 
         def counting_save(data):
             nonlocal call_count
             call_count += 1
             original(data)
 
-        monkeypatch.setattr(mod, "_save_index", counting_save)
+        monkeypatch.setattr(mod, "_write_headers", counting_save)
 
         with CacheBatch() as cb:
             cb.store_header("g:a", _gmail_msg("a"), provider=GMAIL)
@@ -406,14 +406,14 @@ class TestCacheBatch:
         """An empty batch should not write to disk."""
         import ts4k.state.cache as mod
         call_count = 0
-        original = mod._save_index
+        original = mod._write_headers
 
         def counting_save(data):
             nonlocal call_count
             call_count += 1
             original(data)
 
-        monkeypatch.setattr(mod, "_save_index", counting_save)
+        monkeypatch.setattr(mod, "_write_headers", counting_save)
 
         with CacheBatch():
             pass

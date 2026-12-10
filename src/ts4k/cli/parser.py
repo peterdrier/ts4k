@@ -176,7 +176,8 @@ def _build_parser() -> argparse.ArgumentParser:
             "  ts4k l -q invoice -s g -n 10             # Gmail search, 10 results\n"
             "  ts4k l --since 6h -s g -k work           # last 6h Gmail, refs under 'work'\n"
             "  ts4k l --since 2d --threads              # one row per thread\n"
-            "  ts4k l -q 'subject:urgent' -f json       # query, JSON output"
+            "  ts4k l -q 'subject:urgent' -f json       # query, JSON output\n"
+            "  ts4k l -q invoice --offline              # search cache, no API calls"
         ),
         formatter_class=argparse.RawDescriptionHelpFormatter,
     )
@@ -188,6 +189,7 @@ def _build_parser() -> argparse.ArgumentParser:
     ls.add_argument("--domain", help="Filter by sender domain (e.g. example.com)")
     ls.add_argument("--key", "-k", help="Accumulate refs under a key (use with get -k KEY N)")
     ls.add_argument("--threads", action="store_true", help="One row per thread (refs resolve to threads)")
+    ls.add_argument("--offline", action="store_true", help="Full-text search the local cache only (no API calls)")
     _add_common_args(ls)
     ls.set_defaults(func=_cmd_list)
 
@@ -415,7 +417,8 @@ def _build_parser() -> argparse.ArgumentParser:
             "  ts4k cache stats                 # show cache size/counts\n"
             "  ts4k cache clear                 # clear entire cache\n"
             "  ts4k cache clear -s g            # clear Gmail cache only\n"
-            "  ts4k cache clear --stale         # clear old-schema entries"
+            "  ts4k cache clear --stale         # clear old-schema entries\n"
+            "  ts4k cache prune --max-age-days 365"
         ),
         formatter_class=argparse.RawDescriptionHelpFormatter,
     )
@@ -424,6 +427,9 @@ def _build_parser() -> argparse.ArgumentParser:
     ca_clear = ca_sub.add_parser("clear", help="Clear cached messages")
     ca_clear.add_argument("--source", "-s", help="Clear only this source (e.g. g, o)")
     ca_clear.add_argument("--stale", action="store_true", help="Only clear stale (old schema) entries")
+    ca_prune = ca_sub.add_parser("prune", help="Drop old messages and/or cap cache size")
+    ca_prune.add_argument("--max-age-days", type=int, help="Drop messages dated more than N days ago")
+    ca_prune.add_argument("--max-bytes", type=int, help="Keep only the newest messages fitting in N bytes")
     ca.set_defaults(func=_cmd_cache)
 
     # --- manage / m ---

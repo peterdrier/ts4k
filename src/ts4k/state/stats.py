@@ -28,6 +28,8 @@ import os
 from pathlib import Path
 from typing import Any
 
+from ts4k.state._lock import locked
+
 _CONFIG_DIR = Path(os.environ.get("TS4K_CONFIG_DIR", "~/.config/ts4k")).expanduser()
 _STATS_FILE = _CONFIG_DIR / "stats.json"
 
@@ -79,6 +81,7 @@ def _save(data: dict[str, Any]) -> None:
 # ---------------------------------------------------------------------------
 
 
+@locked(lambda: _STATS_FILE)
 def record(
     *,
     command: str,
@@ -150,6 +153,7 @@ def savings_pct() -> float:
     return round((1 - bytes_out / bytes_in) * 100, 1)
 
 
+@locked(lambda: _STATS_FILE)
 def reset() -> None:
     """Clear all stats."""
     if _STATS_FILE.exists():

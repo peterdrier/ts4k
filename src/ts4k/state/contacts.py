@@ -31,6 +31,8 @@ import json
 import os
 from pathlib import Path
 
+from ts4k.state._lock import locked
+
 _CONFIG_DIR = Path(os.environ.get("TS4K_CONFIG_DIR", "~/.config/ts4k")).expanduser()
 _CONTACTS_FILE = _CONFIG_DIR / "contacts.json"
 
@@ -64,6 +66,7 @@ def _save(data: dict[str, list[str]]) -> None:
 # ---------------------------------------------------------------------------
 
 
+@locked(lambda: _CONTACTS_FILE)
 def link(alias: str, *identifiers: str) -> list[str]:
     """Add one or more identifiers to *alias*.
 
@@ -82,6 +85,7 @@ def link(alias: str, *identifiers: str) -> list[str]:
     return existing
 
 
+@locked(lambda: _CONTACTS_FILE)
 def unlink(alias: str, *identifiers: str) -> list[str] | None:
     """Remove identifiers from *alias*.
 
@@ -154,6 +158,7 @@ def list_all() -> dict[str, list[str]]:
     return _load()
 
 
+@locked(lambda: _CONTACTS_FILE)
 def clear() -> None:
     """Delete all contacts."""
     if _CONTACTS_FILE.exists():

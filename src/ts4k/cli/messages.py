@@ -5,7 +5,7 @@ from __future__ import annotations
 import argparse
 import sys
 
-from ts4k import commands
+from ts4k import commands, offline
 from ts4k.cli.common import _refs_path, _suggest_ref_table
 from ts4k.state.refs import RefTable
 
@@ -100,7 +100,8 @@ async def _cmd_list(args: argparse.Namespace) -> None:
     refs = RefTable()
     refs.load(_refs_path(key))
     threads = getattr(args, "threads", False)
-    result = await commands.list_messages(
+    list_fn = offline.list_offline if getattr(args, "offline", False) else commands.list_messages
+    result = await list_fn(
         source=getattr(args, "source", None),
         query=getattr(args, "query", None),
         count=getattr(args, "count", 20) or 20,

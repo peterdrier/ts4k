@@ -10,8 +10,28 @@ from __future__ import annotations
 import json
 import os
 import tempfile
+import time
 from pathlib import Path
 from typing import Any
+
+
+def _replace(tmp: str, path: Path) -> None:
+    """``os.replace`` that rides out a concurrent reader on Windows.
+
+    Windows refuses to replace a file another process has open (a plain
+    ``open()`` doesn't share delete access), so an unlocked reader can make
+    a locked writer's swap fail with ``PermissionError``.  Readers hold the
+    file for microseconds; retry briefly before giving up.
+    """
+    for _ in range(200):
+        try:
+            os.replace(tmp, path)
+            return
+        except PermissionError:
+            if os.name != "nt":
+                raise
+            time.sleep(0.005)
+    os.replace(tmp, path)
 
 
 def safe_write_text(path: Path, text: str) -> None:
@@ -29,7 +49,7 @@ def safe_write_text(path: Path, text: str) -> None:
     try:
         with os.fdopen(fd, "w", encoding="utf-8") as f:
             f.write(text)
-        os.replace(tmp, path)
+        _replace(tmp, path)
     except BaseException:
         try:
             os.unlink(tmp)
@@ -59,7 +79,7 @@ def safe_write_json(
         with os.fdopen(fd, "w", encoding="utf-8") as f:
             json.dump(data, f, indent=indent, sort_keys=sort_keys)
             f.write("\n")
-        os.replace(tmp, path)
+        _replace(tmp, path)
     except BaseException:
         try:
             os.unlink(tmp)
