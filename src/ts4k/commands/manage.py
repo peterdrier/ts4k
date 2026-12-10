@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-from pathlib import Path
 from typing import Any
 
 from ts4k.commands.messages import _resolve_ref
@@ -10,6 +9,8 @@ from ts4k.commands.registry import (
     _ensure_sources,
     _mailbox_identity,
     _make_adapter,
+    get_spec,
+    providers_with,
 )
 from ts4k.core.format import (
     estimate_size,
@@ -195,13 +196,10 @@ async def sync_contacts(source: str | None = None, apply: bool = False) -> str:
     Preview-first: without *apply* this fetches, plans, and prints — the
     contact map is not touched.
     """
-    from ts4k.adapters.carddav import CarddavAdapter, CarddavAdapterConfig
-    from ts4k.auth.caldav import ICLOUD_CARDDAV_URL
-
     all_cfg = _ensure_sources()
     books = {
         p: c for p, c in all_cfg.items()
-        if c.get("provider", "").lower() == "carddav"
+        if c.get("provider", "").lower() in providers_with("contacts")
     }
 
     if source:
@@ -230,11 +228,7 @@ async def sync_contacts(source: str | None = None, apply: bool = False) -> str:
     if not email:
         return f"Error: CardDAV source {prefix!r} has no email configured."
 
-    adapter = CarddavAdapter(CarddavAdapterConfig(
-        email=email,
-        server_url=cfg.get("server_url", ICLOUD_CARDDAV_URL),
-        config_dir=Path(cfg["config_dir"]) if cfg.get("config_dir") else None,
-    ))
+    adapter = get_spec(cfg["provider"]).factory(prefix, cfg)
     async with adapter:
         records = await adapter.list_contacts()
 

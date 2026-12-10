@@ -13,12 +13,14 @@ from typing import Any
 from ts4k.commands.auth import check_token_health
 from ts4k.commands.messages import _normalize_message, _since_to_gmail_query
 from ts4k.commands.registry import (
+    _CACHEABLE_PROVIDERS,
     _NON_MESSAGE_PROVIDERS,
     _current_mailboxes,
     _ensure_sources,
     _mailbox_identity,
     _make_adapter,
     _resolve_prefixes,
+    all_specs,
 )
 from ts4k.core.format import (
     estimate_size,
@@ -133,7 +135,7 @@ def get_status(
     total_msgs = st.get("total_messages", 0)
     pct = stats.savings_pct()
 
-    _provider_labels = {"gmail": "Gmail", "whatsapp": "WhatsApp", "o365": "O365", "github": "GitHub", "http": "HTTP", "o365cal": "O365 Cal", "gcal": "GCal", "caldav": "CalDAV", "carddav": "CardDAV"}
+    _provider_labels = {spec.name: spec.label for spec in all_specs()}
 
     lines.append("")
     lines.append("Stats:")
@@ -226,7 +228,7 @@ async def preload(
         return f"Error: source {prefix!r} not found."
 
     provider = cfg.get("provider", "").lower()
-    cacheable = provider in cache.CACHEABLE_PROVIDERS
+    cacheable = provider in _CACHEABLE_PROVIDERS
 
     # Gate on the provider, never the prefix: prefixes are user-chosen, so
     # a GitHub source could be named "g" or "o" and slip through a
