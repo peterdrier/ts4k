@@ -1,33 +1,59 @@
-"""Message cache — local store for normalized messages.
+"""Message cache — local SQLite store for normalized messages.
 
-Stores cached messages under ``~/.config/ts4k/cache/``:
+One stdlib ``sqlite3`` database in WAL mode at ``<config>/cache/cache.db``:
 
-- ``index.json`` — header-only dict keyed by prefixed message ID.
-  Supports fast listing/filtering without loading bodies.
-- ``bodies/`` — one ``.json`` file per message with the full normalized body.
-  Named by URL-safe msg ID (colons replaced with underscores).
+- ``messages`` — one row per header; the full header dict is kept as JSON,
+  with the fields we filter/aggregate on (source, mailbox, UTC date, thread,
+  sender, subject, schema version) denormalized into indexed columns.
+- ``bodies`` — full normalized body text keyed by message ID.
+- ``messages_fts`` — FTS5 index over subject, sender and body, kept in sync
+  by triggers.  Builds without FTS5 fall back to ``LIKE`` search.
+
+Each call opens a short-lived connection (``busy_timeout`` + short
+``BEGIN IMMEDIATE`` write transactions), so the cache is safe across the
+MCP server's threads and concurrent CLI processes.  Nothing here builds a
+filesystem path from a message ID.
+
+The legacy JSON layout (``index.json`` + ``bodies/*.json``) is imported
+automatically on first use and renamed to ``*.migrated`` once every entry
+is verified present in the database.  The import is idempotent and safe to
+re-run after an interruption.
 
 Only adapters that make network round-trips (Gmail, O365) participate.
 WhatsApp reads from a local SQLite DB and is excluded.
 
-The index carries a ``_meta.schema_version`` field.  When normalize logic
-or cache format changes, bump ``SCHEMA_VERSION``.  Entries written under
-an older version are treated as cache misses.
+Rows carry the ``SCHEMA_VERSION`` they were written under.  When normalize
+logic or cache format changes, bump ``SCHEMA_VERSION``; older rows are then
+treated as cache misses.
 """
 
 from __future__ import annotations
 
 import json
+import logging
 import os
+import re
 import shutil
-from datetime import datetime, timezone
+import sqlite3
+import threading
+from collections import OrderedDict
+from contextlib import contextmanager
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
-from typing import Any
+from typing import Any, Iterable, Iterator, Sequence
+
+from ts4k.core.tz import parse_utc
+from ts4k.state._lock import file_lock
+
+logger = logging.getLogger(__name__)
 
 _CONFIG_DIR = Path(os.environ.get("TS4K_CONFIG_DIR", "~/.config/ts4k")).expanduser()
 _CACHE_DIR = _CONFIG_DIR / "cache"
+# Legacy JSON layout — read only by the one-time migration.
 _INDEX_FILE = _CACHE_DIR / "index.json"
 _BODIES_DIR = _CACHE_DIR / "bodies"
+
+DB_NAME = "cache.db"
 
 # 2: readable-body-mode work changed compact normalization output — nested
 # tables inside layout wrappers now convert to pipe rows, and link dedup no
@@ -49,46 +75,440 @@ CACHEABLE_PROVIDERS = {"gmail", "o365"}
 # Minimum free disk space required for preload operations.
 MIN_FREE_BYTES = 5 * 1024 ** 3  # 5 GB
 
+_BUSY_TIMEOUT_S = 15.0
+
 
 # ---------------------------------------------------------------------------
-# Persistence
+# Schema
+# ---------------------------------------------------------------------------
+
+_DDL = """
+CREATE TABLE IF NOT EXISTS messages (
+    id INTEGER PRIMARY KEY,
+    msg_id TEXT NOT NULL UNIQUE,
+    source TEXT NOT NULL DEFAULT '',
+    mailbox TEXT NOT NULL DEFAULT '',
+    date_utc TEXT NOT NULL DEFAULT '',
+    thread_id TEXT,
+    sender TEXT NOT NULL DEFAULT '',
+    subject TEXT NOT NULL DEFAULT '',
+    schema_version INTEGER NOT NULL DEFAULT 0,
+    cached_at TEXT NOT NULL DEFAULT '',
+    header TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS ix_messages_src_mbox_date
+    ON messages(source, mailbox, date_utc);
+CREATE INDEX IF NOT EXISTS ix_messages_thread ON messages(thread_id);
+CREATE INDEX IF NOT EXISTS ix_messages_sender ON messages(sender);
+CREATE INDEX IF NOT EXISTS ix_messages_schema ON messages(schema_version);
+CREATE INDEX IF NOT EXISTS ix_messages_date ON messages(date_utc);
+CREATE TABLE IF NOT EXISTS bodies (
+    msg_id TEXT PRIMARY KEY,
+    body TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS meta (
+    key TEXT PRIMARY KEY,
+    value TEXT NOT NULL
+);
+"""
+
+_FTS_DDL = """
+CREATE VIRTUAL TABLE IF NOT EXISTS messages_fts USING fts5(
+    subject, sender, body, tokenize = 'unicode61 remove_diacritics 2'
+);
+CREATE TRIGGER IF NOT EXISTS messages_fts_ai AFTER INSERT ON messages BEGIN
+    INSERT INTO messages_fts(rowid, subject, sender, body) VALUES (
+        new.id, new.subject, new.sender,
+        coalesce((SELECT body FROM bodies WHERE msg_id = new.msg_id), ''));
+END;
+CREATE TRIGGER IF NOT EXISTS messages_fts_au AFTER UPDATE OF subject, sender ON messages BEGIN
+    UPDATE messages_fts SET subject = new.subject, sender = new.sender
+        WHERE rowid = new.id;
+END;
+CREATE TRIGGER IF NOT EXISTS messages_fts_ad AFTER DELETE ON messages BEGIN
+    DELETE FROM messages_fts WHERE rowid = old.id;
+END;
+CREATE TRIGGER IF NOT EXISTS bodies_fts_ai AFTER INSERT ON bodies BEGIN
+    UPDATE messages_fts SET body = new.body
+        WHERE rowid = (SELECT id FROM messages WHERE msg_id = new.msg_id);
+END;
+CREATE TRIGGER IF NOT EXISTS bodies_fts_au AFTER UPDATE OF body ON bodies BEGIN
+    UPDATE messages_fts SET body = new.body
+        WHERE rowid = (SELECT id FROM messages WHERE msg_id = new.msg_id);
+END;
+CREATE TRIGGER IF NOT EXISTS bodies_fts_ad AFTER DELETE ON bodies BEGIN
+    UPDATE messages_fts SET body = ''
+        WHERE rowid = (SELECT id FROM messages WHERE msg_id = old.msg_id);
+END;
+"""
+
+_FTS_TRIGGERS = (
+    "messages_fts_ai", "messages_fts_au", "messages_fts_ad",
+    "bodies_fts_ai", "bodies_fts_au", "bodies_fts_ad",
+)
+
+_UPSERT_HEADER = """
+INSERT INTO messages (msg_id, source, mailbox, date_utc, thread_id, sender,
+                      subject, schema_version, cached_at, header)
+VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+ON CONFLICT(msg_id) DO UPDATE SET
+    source = excluded.source, mailbox = excluded.mailbox,
+    date_utc = excluded.date_utc, thread_id = excluded.thread_id,
+    sender = excluded.sender, subject = excluded.subject,
+    schema_version = excluded.schema_version, cached_at = excluded.cached_at,
+    header = excluded.header
+"""
+
+_INSERT_HEADER_IGNORE = """
+INSERT OR IGNORE INTO messages (msg_id, source, mailbox, date_utc, thread_id,
+                                sender, subject, schema_version, cached_at, header)
+VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+"""
+
+_UPSERT_BODY = """
+INSERT INTO bodies (msg_id, body) VALUES (?, ?)
+ON CONFLICT(msg_id) DO UPDATE SET body = excluded.body
+"""
+
+# When a header changes hands between mailboxes, drop the old account's body
+# so it can't be served under the new header (ts4k#87).
+_DROP_STALE_BODY = """
+DELETE FROM bodies WHERE msg_id = ? AND EXISTS (
+    SELECT 1 FROM messages WHERE msg_id = ? AND mailbox != ?)
+"""
+
+
+# ---------------------------------------------------------------------------
+# Connection management
+# ---------------------------------------------------------------------------
+
+_fts5: bool | None = None
+_init_guard = threading.Lock()
+_initialized: set[str] = set()
+
+
+def fts5_available() -> bool:
+    """True if this Python's SQLite build has the FTS5 extension."""
+    global _fts5
+    if _fts5 is None:
+        probe = sqlite3.connect(":memory:")
+        try:
+            probe.execute("CREATE VIRTUAL TABLE t USING fts5(x)")
+            _fts5 = True
+        except sqlite3.OperationalError:
+            _fts5 = False
+        finally:
+            probe.close()
+    return _fts5
+
+
+def _db_path() -> Path:
+    return _CACHE_DIR / DB_NAME
+
+
+def _pylower(value: Any) -> str:
+    return str(value).lower() if value is not None else ""
+
+
+def _open(path: Path) -> sqlite3.Connection:
+    conn = sqlite3.connect(path, timeout=_BUSY_TIMEOUT_S, isolation_level=None)
+    conn.execute(f"PRAGMA busy_timeout = {int(_BUSY_TIMEOUT_S * 1000)}")
+    conn.execute("PRAGMA synchronous = NORMAL")
+    conn.create_function("pylower", 1, _pylower, deterministic=True)
+    return conn
+
+
+# Per-thread connection pool (small LRU keyed by DB path).  Reusing a
+# connection avoids the WAL checkpoint SQLite runs whenever the last
+# connection closes; a thread never shares its connections.
+_POOL_SIZE = 4
+_local = threading.local()
+
+
+def _pool() -> OrderedDict[str, sqlite3.Connection]:
+    pool = getattr(_local, "pool", None)
+    if pool is None:
+        pool = _local.pool = OrderedDict()
+    return pool
+
+
+def close() -> None:
+    """Close this thread's pooled cache connections."""
+    pool = _pool()
+    while pool:
+        pool.popitem()[1].close()
+
+
+@contextmanager
+def _connect() -> Iterator[sqlite3.Connection]:
+    """Yield this thread's connection to an initialized cache DB."""
+    path = _db_path()
+    key = str(path)
+    pool = _pool()
+    if key not in _initialized or not path.exists() or _legacy_present():
+        stale = pool.pop(key, None)
+        if stale is not None and not path.exists():
+            stale.close()  # DB file was removed underneath us
+        elif stale is not None:
+            pool[key] = stale
+        path.parent.mkdir(parents=True, exist_ok=True)
+        with _init_guard, file_lock(path):
+            conn = _open(path)
+            try:
+                _init_schema(conn)
+                _migrate_legacy(conn)
+            finally:
+                conn.close()
+            _initialized.add(key)
+    conn = pool.get(key)
+    if conn is None:
+        conn = pool[key] = _open(path)
+        while len(pool) > _POOL_SIZE:
+            pool.popitem(last=False)[1].close()
+    else:
+        pool.move_to_end(key)
+    yield conn
+
+
+@contextmanager
+def _write() -> Iterator[sqlite3.Connection]:
+    """Yield a connection inside one short ``BEGIN IMMEDIATE`` transaction."""
+    with _connect() as conn:
+        conn.execute("BEGIN IMMEDIATE")
+        try:
+            yield conn
+        except BaseException:
+            conn.execute("ROLLBACK")
+            raise
+        conn.execute("COMMIT")
+
+
+def _has_object(conn: sqlite3.Connection, name: str) -> bool:
+    row = conn.execute(
+        "SELECT 1 FROM sqlite_master WHERE name = ?", (name,)
+    ).fetchone()
+    return row is not None
+
+
+def _init_schema(conn: sqlite3.Connection) -> None:
+    conn.execute("PRAGMA journal_mode = WAL")
+    conn.executescript(_DDL)
+    has_fts = _has_object(conn, "messages_fts")
+    stale = conn.execute(
+        "SELECT value FROM meta WHERE key = 'fts_stale'"
+    ).fetchone()
+    if fts5_available():
+        if not has_fts or (stale and stale[0] == "1"):
+            conn.execute("BEGIN IMMEDIATE")
+            for stmt in _split_sql(_FTS_DDL):
+                conn.execute(stmt)
+            conn.execute("DELETE FROM messages_fts")
+            conn.execute(
+                "INSERT INTO messages_fts(rowid, subject, sender, body) "
+                "SELECT m.id, m.subject, m.sender, coalesce(b.body, '') "
+                "FROM messages m LEFT JOIN bodies b ON b.msg_id = m.msg_id"
+            )
+            conn.execute(
+                "INSERT OR REPLACE INTO meta(key, value) VALUES ('fts_stale', '0')"
+            )
+            conn.execute("COMMIT")
+    elif has_fts:
+        # Opened by a build without FTS5: drop the sync triggers (they can't
+        # run here) and rebuild the index next time FTS5 is available.
+        for trig in _FTS_TRIGGERS:
+            conn.execute(f"DROP TRIGGER IF EXISTS {trig}")
+        conn.execute(
+            "INSERT OR REPLACE INTO meta(key, value) VALUES ('fts_stale', '1')"
+        )
+
+
+def _split_sql(script: str) -> list[str]:
+    """Split a DDL script into statements (triggers contain inner ``;``)."""
+    stmts, buf = [], []
+    for line in script.strip().splitlines():
+        buf.append(line)
+        joined = "\n".join(buf).strip()
+        if joined.endswith(";") and (
+            not joined.upper().startswith("CREATE TRIGGER") or joined.endswith("END;")
+        ):
+            stmts.append(joined)
+            buf = []
+    return stmts
+
+
+def _use_fts(conn: sqlite3.Connection) -> bool:
+    return fts5_available() and _has_object(conn, "messages_fts")
+
+
+# ---------------------------------------------------------------------------
+# Row helpers
 # ---------------------------------------------------------------------------
 
 
-def _load_index() -> dict[str, Any]:
-    """Load the index from disk, or return empty structure."""
-    if not _INDEX_FILE.exists():
-        return {"_meta": {"schema_version": SCHEMA_VERSION}, "messages": {}}
+def _utc_iso(value: Any) -> str:
+    """Normalize a stored date to ``YYYY-MM-DDTHH:MM:SSZ`` (UTC); raw if unparseable."""
+    if not value:
+        return ""
+    text = str(value)
+    dt = parse_utc(text)
+    if dt is None:
+        return text
+    return dt.strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+def _as_int(value: Any) -> int:
     try:
-        data = json.loads(_INDEX_FILE.read_text(encoding="utf-8"))
-        if isinstance(data, dict) and "messages" in data:
-            return data
-    except (json.JSONDecodeError, OSError):
-        pass
-    return {"_meta": {"schema_version": SCHEMA_VERSION}, "messages": {}}
+        return int(value)
+    except (TypeError, ValueError):
+        return 0
 
 
-def _save_index(data: dict[str, Any]) -> None:
-    """Persist the index to disk."""
-    from ts4k.state._io import safe_write_json
-    data.setdefault("_meta", {})["schema_version"] = SCHEMA_VERSION
-    safe_write_json(_INDEX_FILE, data)
+def _header_row(msg_id: str, entry: dict) -> tuple:
+    tid = entry.get("thread_id")
+    return (
+        msg_id,
+        str(entry.get("source", "") or ""),
+        str(entry.get("_mailbox", "") or ""),
+        _utc_iso(entry.get("date", "")),
+        str(tid) if tid not in (None, "") else None,
+        str(entry.get("from", "") or ""),
+        str(entry.get("subject", "") or ""),
+        _as_int(entry.get("_schema_version", 0)),
+        str(entry.get("_cached_at", "") or ""),
+        json.dumps(entry, ensure_ascii=False, default=str),
+    )
 
 
-def _body_path(msg_id: str) -> Path:
-    """Return the file path for a cached body, using URL-safe ID."""
-    safe = msg_id.replace(":", "_")
-    return _BODIES_DIR / f"{safe}.json"
+def _new_entry(header: dict, mailbox: str) -> dict:
+    entry = {k: v for k, v in header.items() if k != "body"}
+    entry["_schema_version"] = SCHEMA_VERSION
+    entry["_mailbox"] = mailbox
+    entry["_cached_at"] = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+    return entry
 
 
-def _is_current(entry: dict) -> bool:
-    """True if *entry* was written under the current schema version."""
-    return entry.get("_schema_version", 0) >= SCHEMA_VERSION
+def _mailbox_clause(mailboxes: dict[str, str] | None) -> tuple[str, list[Any]]:
+    """SQL fragment dropping rows whose prefix now points at another mailbox."""
+    if not mailboxes:
+        return "", []
+    marks = ", ".join("?" for _ in mailboxes)
+    pairs = " OR ".join("(m.source = ? AND m.mailbox = ?)" for _ in mailboxes)
+    params: list[Any] = list(mailboxes)
+    for src, mbox in mailboxes.items():
+        params += [src, mbox]
+    return f" AND (m.source NOT IN ({marks}) OR {pairs})", params
+
+
+# ---------------------------------------------------------------------------
+# Legacy JSON migration
+# ---------------------------------------------------------------------------
+
+
+def _legacy_present() -> bool:
+    return _INDEX_FILE.is_file() or _BODIES_DIR.is_dir()
+
+
+def _retire(path: Path) -> None:
+    """Rename a migrated legacy file/dir to ``<name>.migrated`` (never clobbers)."""
+    target = path.with_name(path.name + ".migrated")
+    n = 1
+    while target.exists():
+        target = path.with_name(f"{path.name}.migrated.{n}")
+        n += 1
+    os.rename(path, target)
+
+
+def _read_legacy() -> tuple[dict[str, dict], dict[str, str]]:
+    entries: dict[str, dict] = {}
+    if _INDEX_FILE.is_file():
+        try:
+            data = json.loads(_INDEX_FILE.read_text(encoding="utf-8"))
+            msgs = data.get("messages") if isinstance(data, dict) else None
+        except (json.JSONDecodeError, OSError, UnicodeDecodeError) as exc:
+            logger.warning("legacy cache index unreadable, skipping: %s", exc)
+            msgs = None
+        if isinstance(msgs, dict):
+            entries = {
+                k: v for k, v in msgs.items()
+                if isinstance(k, str) and k and isinstance(v, dict)
+            }
+
+    bodies: dict[str, str] = {}
+    if _BODIES_DIR.is_dir() and entries:
+        # Map existing files by stem rather than building paths from IDs.
+        files = {f.stem: f for f in _BODIES_DIR.iterdir() if f.suffix == ".json"}
+        for msg_id in entries:
+            f = files.get(msg_id.replace(":", "_"))
+            if f is None:
+                continue
+            try:
+                body = json.loads(f.read_text(encoding="utf-8")).get("body")
+            except (json.JSONDecodeError, OSError, UnicodeDecodeError, AttributeError):
+                continue
+            if isinstance(body, str):
+                bodies[msg_id] = body
+    return entries, bodies
+
+
+def _migrate_legacy(conn: sqlite3.Connection) -> None:
+    """Import ``index.json`` + ``bodies/`` once; retire them after verifying.
+
+    Rows already in the database win (``INSERT OR IGNORE``), so re-running
+    after an interrupted import is harmless.  The legacy files are renamed
+    to ``*.migrated`` only after every importable entry is confirmed present.
+    """
+    if not _legacy_present():
+        return
+    entries, bodies = _read_legacy()
+
+    conn.execute("BEGIN IMMEDIATE")
+    try:
+        conn.executemany(
+            _INSERT_HEADER_IGNORE,
+            (_header_row(mid, e) for mid, e in entries.items()),
+        )
+        conn.executemany(
+            "INSERT OR IGNORE INTO bodies(msg_id, body) VALUES (?, ?)",
+            bodies.items(),
+        )
+    except BaseException:
+        conn.execute("ROLLBACK")
+        raise
+    conn.execute("COMMIT")
+
+    have_msgs = {r[0] for r in conn.execute("SELECT msg_id FROM messages")}
+    have_bodies = {r[0] for r in conn.execute("SELECT msg_id FROM bodies")}
+    missing = (set(entries) - have_msgs) | (set(bodies) - have_bodies)
+    if missing:
+        logger.warning(
+            "legacy cache migration incomplete (%d missing); keeping JSON files",
+            len(missing),
+        )
+        return
+
+    for legacy in (_INDEX_FILE, _BODIES_DIR):
+        if legacy.exists():
+            try:
+                _retire(legacy)
+            except OSError as exc:
+                logger.warning("could not retire legacy cache %s: %s", legacy, exc)
+                return
+    logger.info("migrated %d cached messages to %s", len(entries), _db_path())
 
 
 # ---------------------------------------------------------------------------
 # Write API
 # ---------------------------------------------------------------------------
+
+
+def _write_headers(items: Sequence[tuple[str, dict]]) -> None:
+    """Upsert prepared ``(msg_id, entry)`` headers in one transaction."""
+    with _write() as conn:
+        for msg_id, entry in items:
+            conn.execute(
+                _DROP_STALE_BODY, (msg_id, msg_id, entry.get("_mailbox", ""))
+            )
+            conn.execute(_UPSERT_HEADER, _header_row(msg_id, entry))
 
 
 def store_header(
@@ -110,48 +530,28 @@ def store_header(
     """
     if provider.lower() not in CACHEABLE_PROVIDERS:
         return
-
-    index = _load_index()
-    _drop_stale_body(index, msg_id, mailbox)
-    entry = {k: v for k, v in header.items() if k != "body"}
-    entry["_schema_version"] = SCHEMA_VERSION
-    entry["_mailbox"] = mailbox
-    entry["_cached_at"] = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
-    index["messages"][msg_id] = entry
-    _save_index(index)
-
-
-def _drop_stale_body(index: dict, msg_id: str, mailbox: str) -> None:
-    """Remove the cached body when a header changes hands between mailboxes.
-
-    Bodies live in separate untagged files keyed only by message ID.  If a
-    repointed prefix yields the same prefixed ID, restamping the header
-    with the new mailbox would otherwise leave the old account's body to be
-    served under the new header (ts4k#87).
-    """
-    prev = index["messages"].get(msg_id)
-    if prev is not None and prev.get("_mailbox", "") != mailbox:
-        body_file = _body_path(msg_id)
-        if body_file.exists():
-            body_file.unlink()
+    _write_headers([(msg_id, _new_entry(header, mailbox))])
 
 
 def store_body(msg_id: str, body: str) -> None:
-    """Cache a message body to a separate file."""
-    from ts4k.state._io import safe_write_json
-    safe_write_json(_body_path(msg_id), {"body": body}, indent=None)
+    """Cache a message body."""
+    with _write() as conn:
+        conn.execute(_UPSERT_BODY, (msg_id, body))
 
 
 def store_message(
     msg_id: str, msg: dict, provider: str = "", mailbox: str = ""
 ) -> None:
-    """Cache a full message (header + body in one call)."""
+    """Cache a full message (header + body in one transaction)."""
     if provider.lower() not in CACHEABLE_PROVIDERS:
         return
-    store_header(msg_id, msg, provider=provider, mailbox=mailbox)
+    entry = _new_entry(msg, mailbox)
     body = msg.get("body")
-    if body:
-        store_body(msg_id, body)
+    with _write() as conn:
+        conn.execute(_DROP_STALE_BODY, (msg_id, msg_id, mailbox))
+        conn.execute(_UPSERT_HEADER, _header_row(msg_id, entry))
+        if body:
+            conn.execute(_UPSERT_BODY, (msg_id, body))
 
 
 # ---------------------------------------------------------------------------
@@ -159,11 +559,13 @@ def store_message(
 # ---------------------------------------------------------------------------
 
 
-def _mailbox_matches(entry: dict, mailbox: str | None) -> bool:
-    """True if *entry* belongs to *mailbox* (``None`` skips the check)."""
-    if mailbox is None:
-        return True
-    return entry.get("_mailbox", "") == mailbox
+def _hit(row: tuple | None, mailbox: str | None) -> dict | None:
+    """Decode a ``(header, schema_version, mailbox)`` row, or None if stale/foreign."""
+    if row is None or row[1] < SCHEMA_VERSION:
+        return None
+    if mailbox is not None and row[2] != mailbox:
+        return None
+    return json.loads(row[0])
 
 
 def get_header(msg_id: str, mailbox: str | None = None) -> dict | None:
@@ -173,35 +575,37 @@ def get_header(msg_id: str, mailbox: str | None = None) -> dict | None:
     a miss — the prefix may have been repointed at another account since
     the entry was written (ts4k#87).
     """
-    index = _load_index()
-    entry = index["messages"].get(msg_id)
-    if entry is None or not _is_current(entry):
-        return None
-    if not _mailbox_matches(entry, mailbox):
-        return None
-    return entry
+    with _connect() as conn:
+        row = conn.execute(
+            "SELECT header, schema_version, mailbox FROM messages WHERE msg_id = ?",
+            (msg_id,),
+        ).fetchone()
+    return _hit(row, mailbox)
 
 
 def get_body(msg_id: str) -> str | None:
     """Return the cached body for *msg_id*, or ``None`` if not cached."""
-    path = _body_path(msg_id)
-    if not path.exists():
-        return None
-    try:
-        data = json.loads(path.read_text(encoding="utf-8"))
-        return data.get("body")
-    except (json.JSONDecodeError, OSError):
-        return None
+    with _connect() as conn:
+        row = conn.execute(
+            "SELECT body FROM bodies WHERE msg_id = ?", (msg_id,)
+        ).fetchone()
+    return row[0] if row else None
 
 
 def get_message(msg_id: str, mailbox: str | None = None) -> dict | None:
     """Return full cached message (header + body), or ``None`` on miss."""
-    header = get_header(msg_id, mailbox=mailbox)
+    with _connect() as conn:
+        row = conn.execute(
+            "SELECT m.header, m.schema_version, m.mailbox, b.body "
+            "FROM messages m LEFT JOIN bodies b ON b.msg_id = m.msg_id "
+            "WHERE m.msg_id = ?",
+            (msg_id,),
+        ).fetchone()
+    header = _hit(row[:3] if row else None, mailbox)
     if header is None:
         return None
-    body = get_body(msg_id)
-    if body is not None:
-        return {**header, "body": body}
+    if row[3] is not None:
+        return {**header, "body": row[3]}
     return header
 
 
@@ -221,7 +625,7 @@ def list_headers(
     contact: str | None = None,
     mailboxes: dict[str, str] | None = None,
 ) -> list[dict]:
-    """Return cached headers matching the filters.
+    """Return cached headers matching the filters, in insertion order.
 
     Parameters
     ----------
@@ -237,83 +641,241 @@ def list_headers(
         but cached from a different mailbox are dropped (ts4k#87);
         prefixes absent from the map are not checked.
     """
-    index = _load_index()
-    results = []
-    for msg_id, entry in index["messages"].items():
-        if not _is_current(entry):
-            continue
-        if source and entry.get("source") != source:
-            continue
-        if since and entry.get("date", "") < since:
-            continue
-        if contact and contact.lower() not in entry.get("from", "").lower():
-            continue
-        if mailboxes is not None and not _mailbox_matches(
-            entry, mailboxes.get(entry.get("source", ""))
-        ):
-            continue
-        results.append({**entry, "id": msg_id})
-    return results
+    sql = "SELECT m.msg_id, m.header FROM messages m WHERE m.schema_version >= ?"
+    params: list[Any] = [SCHEMA_VERSION]
+    if source:
+        sql += " AND m.source = ?"
+        params.append(source)
+    if since:
+        sql += " AND m.date_utc >= ?"
+        params.append(_utc_iso(since))
+    if contact:
+        sql += " AND instr(pylower(m.sender), ?) > 0"
+        params.append(contact.lower())
+    clause, mparams = _mailbox_clause(mailboxes)
+    sql += clause + " ORDER BY m.id"
+    with _connect() as conn:
+        rows = conn.execute(sql, params + mparams).fetchall()
+    return [{**json.loads(header), "id": msg_id} for msg_id, header in rows]
 
 
 def count(source: str | None = None) -> int:
     """Return the number of current (non-stale) cached messages."""
-    index = _load_index()
+    sql = "SELECT COUNT(*) FROM messages WHERE schema_version >= ?"
+    params: list[Any] = [SCHEMA_VERSION]
+    if source:
+        sql += " AND source = ?"
+        params.append(source)
+    with _connect() as conn:
+        return conn.execute(sql, params).fetchone()[0]
+
+
+_WORD_RE = re.compile(r"\w+", re.UNICODE)
+
+
+def fts_query(text: str) -> str | None:
+    """Turn free user text into a safe FTS5 MATCH expression.
+
+    Each word becomes a quoted prefix term (``"word"*``) and terms are
+    ANDed, so FTS5 operators, quotes and column filters in user input are
+    inert.  Returns ``None`` when *text* contains no searchable words.
+    """
+    words = _WORD_RE.findall(text or "")
+    if not words:
+        return None
+    return " ".join('"' + w.replace('"', '""') + '"*' for w in words)
+
+
+def _like_escape(term: str) -> str:
+    return term.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
+
+
+def search_fts(
+    query: str,
+    *,
+    sources: Iterable[str] | None = None,
+    since: str | None = None,
+    sender: str | None = None,
+    mailboxes: dict[str, str] | None = None,
+    limit: int | None = 20,
+) -> list[dict]:
+    """Full-text search over cached subject, sender and body; newest first.
+
+    *query* is free user text (see :func:`fts_query`); an empty query lists
+    the newest cached headers.  Without FTS5, each word must appear as a
+    substring (``LIKE``) instead.  Returned dicts are headers plus ``id``.
+    """
+    words = _WORD_RE.findall(query or "")
+    if (query or "").strip() and not words:
+        return []
+
+    sql = "SELECT m.msg_id, m.header FROM messages m"
+    where = " WHERE m.schema_version >= ?"
+    wparams: list[Any] = [SCHEMA_VERSION]
+    with _connect() as conn:
+        if words and _use_fts(conn):
+            sql += " JOIN messages_fts f ON f.rowid = m.id"
+            where += " AND messages_fts MATCH ?"
+            wparams.append(fts_query(query))
+        elif words:
+            sql += " LEFT JOIN bodies b ON b.msg_id = m.msg_id"
+            for w in words:
+                like = f"%{_like_escape(w)}%"
+                where += (
+                    " AND (m.subject LIKE ? ESCAPE '\\' OR m.sender LIKE ? ESCAPE '\\'"
+                    " OR coalesce(b.body, '') LIKE ? ESCAPE '\\')"
+                )
+                wparams += [like, like, like]
+        if sources is not None:
+            srcs = list(sources)
+            where += f" AND m.source IN ({', '.join('?' for _ in srcs)})"
+            wparams += srcs
+        if since:
+            where += " AND m.date_utc >= ?"
+            wparams.append(_utc_iso(since))
+        if sender:
+            where += " AND instr(pylower(m.sender), ?) > 0"
+            wparams.append(sender.lower())
+        clause, mparams = _mailbox_clause(mailboxes)
+        sql += where + clause + " ORDER BY m.date_utc DESC, m.id DESC"
+        if limit is not None:
+            sql += f" LIMIT {int(limit)}"
+        rows = conn.execute(sql, wparams + mparams).fetchall()
+    return [{**json.loads(header), "id": msg_id} for msg_id, header in rows]
+
+
+# Grouping keys for :func:`group_counts` — a fixed whitelist, never user text.
+_GROUP_EXPRS = {
+    "source": "m.source",
+    "sender": "m.sender",
+    "month": "substr(m.date_utc, 1, 7)",
+}
+
+
+def _overview_where(
+    source: str | None,
+    start: str | None,
+    end: str | None,
+    mailboxes: dict[str, str] | None,
+    sender_terms: Sequence[str] | None,
+) -> tuple[str, list[Any]]:
+    where = " WHERE m.schema_version >= ?"
+    params: list[Any] = [SCHEMA_VERSION]
+    if source:
+        where += " AND m.source = ?"
+        params.append(source)
+    if start:
+        where += " AND m.date_utc >= ?"
+        params.append(start)
+    if end:
+        where += " AND m.date_utc < ?"
+        params.append(end)
+    if sender_terms is not None:
+        terms = list(sender_terms)
+        if not terms:
+            return where + " AND 0", params
+        where += " AND (" + " OR ".join(
+            "instr(pylower(m.sender), ?) > 0" for _ in terms
+        ) + ")"
+        params += [t.lower() for t in terms]
+    clause, mparams = _mailbox_clause(mailboxes)
+    return where + clause, params + mparams
+
+
+def group_counts(
+    keys: Sequence[str],
+    *,
+    source: str | None = None,
+    start: str | None = None,
+    end: str | None = None,
+    mailboxes: dict[str, str] | None = None,
+    sender_terms: Sequence[str] | None = None,
+) -> list[dict[str, Any]]:
+    """Aggregate current headers by *keys* (``source``/``sender``/``month``).
+
+    Returns one dict per group with the key values plus ``count``,
+    ``oldest`` and ``newest`` (UTC ISO, ``None`` if undated), ordered by each
+    group's first-cached message.  *start*/*end* bound ``date_utc``
+    (inclusive/exclusive); *sender_terms* keeps rows whose sender contains
+    any term (case-insensitive).
+    """
+    exprs = [_GROUP_EXPRS[k] for k in keys]
+    where, params = _overview_where(source, start, end, mailboxes, sender_terms)
+    cols = ", ".join(exprs)
+    sql = (
+        f"SELECT {cols}, COUNT(*), MIN(NULLIF(m.date_utc, '')), "
+        f"MAX(NULLIF(m.date_utc, '')) FROM messages m{where} "
+        f"GROUP BY {cols} ORDER BY MIN(m.id)"
+    )
+    with _connect() as conn:
+        rows = conn.execute(sql, params).fetchall()
+    n = len(keys)
+    return [
+        {**dict(zip(keys, r[:n])), "count": r[n], "oldest": r[n + 1], "newest": r[n + 2]}
+        for r in rows
+    ]
+
+
+def thread_counts(
+    *,
+    source: str | None = None,
+    start: str | None = None,
+    end: str | None = None,
+    mailboxes: dict[str, str] | None = None,
+) -> list[dict[str, Any]]:
+    """Message count per thread, with the subject of its first-cached message."""
+    where, params = _overview_where(source, start, end, mailboxes, None)
+    # The bare ``subject`` column takes its value from the MIN(id) row.
+    sql = (
+        "SELECT m.thread_id, m.subject, MIN(m.id), COUNT(*) FROM messages m"
+        f"{where} AND m.thread_id IS NOT NULL AND m.thread_id != '' "
+        "GROUP BY m.thread_id ORDER BY MIN(m.id)"
+    )
+    with _connect() as conn:
+        rows = conn.execute(sql, params).fetchall()
+    return [{"id": r[0], "subject": r[1], "count": r[3]} for r in rows]
+
+
+def _db_bytes() -> int:
     total = 0
-    for entry in index["messages"].values():
-        if not _is_current(entry):
-            continue
-        if source and entry.get("source") != source:
-            continue
-        total += 1
+    for suffix in ("", "-wal"):
+        p = _db_path().with_name(DB_NAME + suffix)
+        if p.exists():
+            total += p.stat().st_size
     return total
 
 
 def stats() -> dict[str, Any]:
     """Return cache statistics.
 
-    Returns a dict with ``total``, ``by_source``, ``bodies``,
-    ``index_bytes``, ``bodies_bytes``, ``stale``.
+    Returns a dict with ``total``, ``stale``, ``by_source``, ``bodies``,
+    ``index_bytes`` (database size excluding body text), ``bodies_bytes``,
+    ``oldest``, ``newest``, ``schema_version``.
     """
-    index = _load_index()
-    messages = index.get("messages", {})
+    with _connect() as conn:
+        rows = conn.execute(
+            "SELECT source, COUNT(*), MIN(NULLIF(date_utc, '')), "
+            "MAX(NULLIF(date_utc, '')) FROM messages "
+            "WHERE schema_version >= ? GROUP BY source",
+            (SCHEMA_VERSION,),
+        ).fetchall()
+        stale = conn.execute(
+            "SELECT COUNT(*) FROM messages WHERE schema_version < ?",
+            (SCHEMA_VERSION,),
+        ).fetchone()[0]
+        bodies_count, bodies_bytes = conn.execute(
+            "SELECT COUNT(*), coalesce(SUM(length(CAST(body AS BLOB))), 0) FROM bodies"
+        ).fetchone()
 
-    by_source: dict[str, int] = {}
-    stale = 0
-    current = 0
-    oldest: str | None = None
-    newest: str | None = None
-
-    for entry in messages.values():
-        if not _is_current(entry):
-            stale += 1
-            continue
-        current += 1
-        src = entry.get("source", "?")
-        by_source[src] = by_source.get(src, 0) + 1
-        d = entry.get("date", "")
-        if d:
-            if oldest is None or d < oldest:
-                oldest = d
-            if newest is None or d > newest:
-                newest = d
-
-    # Disk sizes
-    index_bytes = _INDEX_FILE.stat().st_size if _INDEX_FILE.exists() else 0
-    bodies_bytes = 0
-    bodies_count = 0
-    if _BODIES_DIR.exists():
-        for f in _BODIES_DIR.iterdir():
-            if f.suffix == ".json":
-                bodies_count += 1
-                bodies_bytes += f.stat().st_size
-
+    by_source = {(src or "?"): n for src, n, _, _ in rows}
+    oldest = min((r[2] for r in rows if r[2]), default=None)
+    newest = max((r[3] for r in rows if r[3]), default=None)
     return {
-        "total": current,
+        "total": sum(by_source.values()),
         "stale": stale,
         "by_source": by_source,
         "bodies": bodies_count,
-        "index_bytes": index_bytes,
+        "index_bytes": max(_db_bytes() - bodies_bytes, 0),
         "bodies_bytes": bodies_bytes,
         "oldest": oldest,
         "newest": newest,
@@ -324,6 +886,11 @@ def stats() -> dict[str, Any]:
 # ---------------------------------------------------------------------------
 # Admin API
 # ---------------------------------------------------------------------------
+
+
+def _delete_ids(conn: sqlite3.Connection, ids: list[str]) -> None:
+    conn.executemany("DELETE FROM bodies WHERE msg_id = ?", ((i,) for i in ids))
+    conn.executemany("DELETE FROM messages WHERE msg_id = ?", ((i,) for i in ids))
 
 
 def clear(source: str | None = None, stale_only: bool = False) -> int:
@@ -338,25 +905,64 @@ def clear(source: str | None = None, stale_only: bool = False) -> int:
 
     Returns the number of entries removed.
     """
-    index = _load_index()
-    messages = index.get("messages", {})
-    to_remove: list[str] = []
+    sql = "SELECT msg_id FROM messages WHERE 1"
+    params: list[Any] = []
+    if stale_only:
+        sql += " AND schema_version < ?"
+        params.append(SCHEMA_VERSION)
+    if source:
+        sql += " AND source = ?"
+        params.append(source)
+    with _write() as conn:
+        ids = [r[0] for r in conn.execute(sql, params)]
+        _delete_ids(conn, ids)
+        if not source and not stale_only:
+            conn.execute("DELETE FROM bodies")  # orphan bodies too
+    return len(ids)
 
-    for msg_id, entry in messages.items():
-        if stale_only and _is_current(entry):
-            continue
-        if source and entry.get("source") != source:
-            continue
-        to_remove.append(msg_id)
 
-    for msg_id in to_remove:
-        del messages[msg_id]
-        body_file = _body_path(msg_id)
-        if body_file.exists():
-            body_file.unlink()
+def prune(
+    max_age_days: int | None = None, max_bytes: int | None = None
+) -> dict[str, int]:
+    """Shrink the cache, then reclaim disk space.
 
-    _save_index(index)
-    return len(to_remove)
+    *max_age_days* drops messages dated more than N days ago (undated rows
+    fall back to when they were cached).  *max_bytes* keeps only the newest
+    messages whose stored header + body text fits in N bytes.
+
+    Returns ``{"removed", "bytes_before", "bytes_after"}`` (database size).
+    """
+    before = _db_bytes()
+    doomed: list[str] = []
+    with _write() as conn:
+        if max_age_days is not None:
+            cutoff = (
+                datetime.now(timezone.utc) - timedelta(days=max_age_days)
+            ).strftime("%Y-%m-%dT%H:%M:%SZ")
+            doomed += [r[0] for r in conn.execute(
+                "SELECT msg_id FROM messages "
+                "WHERE coalesce(NULLIF(date_utc, ''), cached_at) < ?",
+                (cutoff,),
+            )]
+            _delete_ids(conn, doomed)
+        if max_bytes is not None:
+            over = [r[0] for r in conn.execute(
+                "SELECT msg_id FROM (SELECT m.msg_id, SUM("
+                "  length(CAST(m.header AS BLOB)) + "
+                "  coalesce(length(CAST(b.body AS BLOB)), 0)"
+                ") OVER (ORDER BY m.date_utc DESC, m.id DESC "
+                "        ROWS UNBOUNDED PRECEDING) AS cum "
+                "FROM messages m LEFT JOIN bodies b ON b.msg_id = m.msg_id) "
+                "WHERE cum > ?",
+                (max_bytes,),
+            )]
+            _delete_ids(conn, over)
+            doomed += over
+    if doomed:
+        with _connect() as conn:
+            conn.execute("VACUUM")
+            conn.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+    return {"removed": len(doomed), "bytes_before": before, "bytes_after": _db_bytes()}
 
 
 def check_disk_space() -> bool:
@@ -377,62 +983,53 @@ def check_disk_space() -> bool:
 
 
 class CacheBatch:
-    """Context manager that batches ``store_header`` calls into a single index write.
+    """Context manager that batches ``store_header`` calls into one transaction.
 
-    For preload loops where thousands of headers are cached per page, this avoids
-    O(n) full-file rewrites of ``index.json``.  Body files are still written
-    individually (they're small independent files).
+    For preload loops where thousands of headers are cached per page, this
+    writes each batch in a single short transaction instead of one per
+    header.  Bodies are still written individually via ``store_body``.
 
     Usage::
 
         with CacheBatch() as cb:
             for entry in listing:
                 cb.store_header(msg_id, entry, provider=provider)
-            # index.json written once on exit
+            # one write transaction on exit
 
     Call ``flush()`` for an explicit mid-batch checkpoint.
     """
 
     def __init__(self) -> None:
-        self._index: dict[str, Any] | None = None
-        self._dirty: bool = False
+        self._pending: list[tuple[str, dict]] | None = None
 
     def __enter__(self) -> CacheBatch:
-        self._index = _load_index()
-        self._dirty = False
+        self._pending = []
         return self
 
     def __exit__(self, *exc: object) -> None:
-        if self._dirty and self._index is not None:
-            _save_index(self._index)
-        self._index = None
+        if self._pending:
+            _write_headers(self._pending)
+        self._pending = None
 
     def store_header(
         self, msg_id: str, header: dict, provider: str = "", mailbox: str = ""
     ) -> None:
-        """Accumulate a header in the in-memory index (no disk write).
+        """Accumulate a header in memory (no disk write).
 
         *provider* and *mailbox* are supplied by the caller — see
         ``store_header`` at module scope for details.
         """
-        if self._index is None:
+        if self._pending is None:
             raise RuntimeError("CacheBatch must be used as a context manager")
 
         if provider.lower() not in CACHEABLE_PROVIDERS:
             return
-
-        _drop_stale_body(self._index, msg_id, mailbox)
-        entry = {k: v for k, v in header.items() if k != "body"}
-        entry["_schema_version"] = SCHEMA_VERSION
-        entry["_mailbox"] = mailbox
-        entry["_cached_at"] = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
-        self._index["messages"][msg_id] = entry
-        self._dirty = True
+        self._pending.append((msg_id, _new_entry(header, mailbox)))
 
     def flush(self) -> None:
         """Write accumulated headers to disk without leaving the batch."""
-        if self._index is None:
+        if self._pending is None:
             raise RuntimeError("CacheBatch must be used as a context manager")
-        if self._dirty:
-            _save_index(self._index)
-            self._dirty = False
+        if self._pending:
+            _write_headers(self._pending)
+            self._pending = []
