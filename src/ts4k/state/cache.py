@@ -113,6 +113,7 @@ def store_header(
     if provider.lower() not in CACHEABLE_PROVIDERS:
         return
 
+    _body_path(msg_id)  # reject unsafe IDs before they reach the index
     index = _load_index()
     _drop_stale_body(index, msg_id, mailbox)
     entry = {k: v for k, v in header.items() if k != "body"}

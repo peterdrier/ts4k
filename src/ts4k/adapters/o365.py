@@ -37,6 +37,7 @@ from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any
+from urllib.parse import unquote, urlsplit
 
 from ts4k.core.safe import (
     ensure_same_origin,
@@ -405,8 +406,11 @@ class O365Adapter(BaseAdapter):
             # @odata.nextLink is a complete URL — call it as-is.
             client = self._require_client()
             # The token may come from the agent: never send the bearer
-            # token anywhere but Graph itself.
+            # token anywhere but this mailbox's message collection on Graph.
             ensure_same_origin(page_token, _GRAPH_ORIGIN)
+            expected = unquote(f"/v1.0{self._base_url()}/messages").lower()
+            if unquote(urlsplit(page_token).path).lower() != expected:
+                raise ValueError(f"page token is not a link for this mailbox: {page_token!r}")
             headers = {"ConsistencyLevel": "eventual"}
             resp = await client.get(page_token, headers=headers)
             resp.raise_for_status()
@@ -419,7 +423,7 @@ class O365Adapter(BaseAdapter):
             }
 
             if page_token:
-                if not page_token.isdigit():
+                if not (page_token.isascii() and page_token.isdigit()):
                     raise ValueError(f"invalid page token: {page_token!r}")
                 params["$skip"] = page_token
 

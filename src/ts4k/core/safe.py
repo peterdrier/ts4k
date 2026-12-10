@@ -10,6 +10,7 @@ through one of these helpers so it can only ever mean one literal value.
 from __future__ import annotations
 
 import re
+import unicodedata
 from pathlib import Path
 from urllib.parse import quote, urlsplit
 
@@ -94,7 +95,7 @@ def safe_child_path(parent: Path, name: str) -> Path:
     """
     if not isinstance(name, str) or not name or name in (".", ".."):
         raise ValueError(f"unsafe filename: {name!r}")
-    if _BAD_FILENAME_CHARS.search(name) or "\x7f" in name:
+    if _BAD_FILENAME_CHARS.search(name) or _has_control_or_format(name):
         raise ValueError(f"unsafe filename: {name!r}")
     stem = name.split(".", 1)[0].rstrip(" ")
     if name[-1] in ". " or _WINDOWS_RESERVED.fullmatch(stem):
@@ -107,6 +108,29 @@ def safe_child_path(parent: Path, name: str) -> Path:
     if child.resolve().parent != root:
         raise ValueError(f"unsafe filename: {name!r}")
     return child
+
+
+def _has_control_or_format(text: str) -> bool:
+    """True for any Cc (C0/C1 control) or Cf (bidi override, BOM, ZW*) char.
+
+    Format characters let a name display as something else —
+    ``photo<RLO>gpj.exe`` renders as ``photoexe.jpg``.
+    """
+    return any(unicodedata.category(ch) in ("Cc", "Cf") for ch in text)
+
+
+def clean_filename(name: str) -> str:
+    """Neutralize an untrusted filename (e.g. a sender's attachment name).
+
+    Characters that mean something to a filesystem, controls, and format
+    characters become ``_``; trailing dots/spaces (stripped by Windows) go.
+    The result still has to pass :func:`safe_child_path`.
+    """
+    cleaned = "".join(
+        "_" if _BAD_FILENAME_CHARS.match(ch) or _has_control_or_format(ch) else ch
+        for ch in name
+    )
+    return cleaned.rstrip(". ") or "file"
 
 
 def ensure_same_origin(url: str, base: httpx.URL | str) -> str:
@@ -131,7 +155,8 @@ def ensure_same_origin(url: str, base: httpx.URL | str) -> str:
 
 
 _ODATA_DATETIME = re.compile(
-    r"\d{4}-\d{2}-\d{2}(T\d{2}:\d{2}(:\d{2}(\.\d{1,7})?)?(Z|[+-]\d{2}:\d{2})?)?"
+    r"\d{4}-\d{2}-\d{2}(T\d{2}:\d{2}(:\d{2}(\.\d{1,7})?)?(Z|[+-]\d{2}:\d{2})?)?",
+    re.ASCII,
 )
 
 

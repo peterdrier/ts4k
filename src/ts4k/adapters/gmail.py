@@ -27,7 +27,7 @@ from pathlib import Path
 from typing import Any
 
 from ts4k.adapters.base import BaseAdapter
-from ts4k.core.safe import search_term
+from ts4k.core.safe import odata_datetime, search_term
 
 logger = logging.getLogger(__name__)
 
@@ -398,6 +398,10 @@ class GmailAdapter(BaseAdapter):
         ``after:<epoch>`` when *since* is given.
         """
         if since:
+            # Epoch seconds or an ISO timestamp — nothing that could append
+            # search operators of its own.
+            if not (since.isascii() and since.isdigit()):
+                odata_datetime(since)
             query = f"after:{since}"
         else:
             query = "newer_than:1d"

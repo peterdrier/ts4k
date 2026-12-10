@@ -558,14 +558,21 @@ def _resolve_http_token(token_file: str | None) -> str:
     path = token_file
     token = ""
     if not path:
-        token = os.environ.get("TS4K_MCP_TOKEN", "").strip()
-        source = "TS4K_MCP_TOKEN"
-        if not token:
-            path = os.environ.get("TS4K_MCP_TOKEN_FILE", "").strip() or None
+        if "TS4K_MCP_TOKEN" in os.environ:
+            # Set-but-blank is a failed secret expansion, not "no auth".
+            token = os.environ["TS4K_MCP_TOKEN"].strip()
+            source = "TS4K_MCP_TOKEN"
+            if not token:
+                raise SystemExit("ts4k-mcp: TS4K_MCP_TOKEN is set but empty")
+        elif "TS4K_MCP_TOKEN_FILE" in os.environ:
+            path = os.environ["TS4K_MCP_TOKEN_FILE"].strip()
             source = "TS4K_MCP_TOKEN_FILE"
+            if not path:
+                raise SystemExit("ts4k-mcp: TS4K_MCP_TOKEN_FILE is set but empty")
     if path:
         try:
-            token = Path(path).expanduser().read_text(encoding="utf-8").strip()
+            # utf-8-sig: a BOM from a Windows editor is not part of the token.
+            token = Path(path).expanduser().read_text(encoding="utf-8-sig").strip()
         except OSError as exc:
             raise SystemExit(f"ts4k-mcp: cannot read token file ({source}): {exc.strerror}")
         if not token:
@@ -578,7 +585,9 @@ def _resolve_http_token(token_file: str | None) -> str:
 
 
 def _check_http_bind(host: str, token: str) -> None:
-    """Fail closed: refuse a non-loopback bind that has no token."""
+    """Fail closed: refuse a weak token, or a non-loopback bind with none."""
+    if token and len(token) < _MIN_TOKEN_LEN:
+        raise SystemExit(f"ts4k-mcp: token is shorter than {_MIN_TOKEN_LEN} characters")
     if not _is_loopback(host) and not token:
         raise SystemExit(
             f"ts4k-mcp: refusing to bind {host!r} without auth. Set "
@@ -647,13 +656,22 @@ def build_http_app(host: str, token: str):
     Enforces the fail-closed bind rule itself, so no caller can assemble
     an open non-loopback app by skipping ``main``.
     """
+    from mcp.server.transport_security import TransportSecuritySettings
+
     _check_http_bind(host, token)
     mcp.settings.host = host
-    if not _is_loopback(host):
-        # FastMCP's DNS-rebinding guard only knows loopback Host headers and
-        # would 421 every remote client; the Bearer token is the guard here
-        # (a rebinding page cannot present it).
-        from mcp.server.transport_security import TransportSecuritySettings
+    if _is_loopback(host):
+        # Set explicitly every time, so an earlier non-loopback build in the
+        # same process can't leave the guard off.
+        mcp.settings.transport_security = TransportSecuritySettings(
+            enable_dns_rebinding_protection=True,
+            allowed_hosts=["127.0.0.1:*", "localhost:*", "[::1]:*"],
+            allowed_origins=["http://127.0.0.1:*", "http://localhost:*", "http://[::1]:*"],
+        )
+    else:
+        # The DNS-rebinding guard only knows loopback Host headers and would
+        # 421 every remote client; the Bearer token is the guard here (a
+        # rebinding page cannot present it).
         mcp.settings.transport_security = TransportSecuritySettings(
             enable_dns_rebinding_protection=False,
         )
@@ -708,6 +726,12 @@ def main() -> None:
     state.set_config_dir(resolved.path, reason=resolved.reason)
 
     if args.context:
+        # One plain directory name: "../../x" must not leave contexts/.
+        from ts4k.core.safe import safe_child_path
+        try:
+            safe_child_path(Path("contexts"), args.context)
+        except ValueError:
+            parser.error(f"invalid --context name: {args.context!r}")
         _apply_context(args.context)
 
     if args.transport == "http":

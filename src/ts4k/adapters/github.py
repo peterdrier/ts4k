@@ -167,19 +167,19 @@ def classify(notification: dict) -> str:
 # ID handling
 # ---------------------------------------------------------------------------
 
-_ISSUE_ID = re.compile(r"^([^/\s]+)/([^/#\s]+)#(\d+)$")
-_COMMENT_ID = re.compile(r"^([^/\s]+)/([^/#\s]+)/comments/(\d+)$")
+_ISSUE_ID = re.compile(r"^([^/\s]+)/([^/#\s]+)#([0-9]+)\Z")
+_COMMENT_ID = re.compile(r"^([^/\s]+)/([^/#\s]+)/comments/([0-9]+)\Z")
 # Inline PR review comments are numbered in their own sequence and are only
 # readable via /pulls/comments/{id}, so they need an ID distinct from an
 # issue comment's — the two ranges overlap, and a shared shape would send
 # one to the wrong endpoint.
-_REVIEW_COMMENT_ID = re.compile(r"^([^/\s]+)/([^/#\s]+)/pull-comments/(\d+)$")
+_REVIEW_COMMENT_ID = re.compile(r"^([^/\s]+)/([^/#\s]+)/pull-comments/([0-9]+)\Z")
 # A review submission's single-item endpoint is nested under its pull
 # request (/pulls/{number}/reviews/{id}), so the ID must carry the PR
 # number as well — unlike an issue comment or inline review comment, whose
 # endpoints are addressable by comment ID alone.
-_REVIEW_ID = re.compile(r"^([^/\s]+)/([^/#\s]+)/pulls/(\d+)/reviews/(\d+)$")
-_NOTIFICATION_ID = re.compile(r"^\d+$")
+_REVIEW_ID = re.compile(r"^([^/\s]+)/([^/#\s]+)/pulls/([0-9]+)/reviews/([0-9]+)\Z")
+_NOTIFICATION_ID = re.compile(r"^[0-9]+\Z")
 
 
 def _strip_prefix(prefixed_id: str, prefix: str) -> str:

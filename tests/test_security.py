@@ -740,7 +740,7 @@ class TestHTTPBindPolicy:
 
         _check_http_bind(host, "")
 
-    def test_default_host_is_loopback(self, monkeypatch):
+    def test_default_host_is_loopback(self, monkeypatch, ts4k_config):
         from ts4k import server
 
         captured = {}
@@ -906,3 +906,655 @@ class TestSessionRefIsolation:
 
         for tool in mcp._tool_manager._tools.values():
             assert "ctx" not in tool.parameters.get("properties", {})
+
+
+# ---------------------------------------------------------------------------
+# Red-team cases (redteam-1c-sonnet-high)
+#
+# Each test asserts the SECURE behaviour: a failing test is a working attack.
+# ---------------------------------------------------------------------------
+
+_EXTRA_SEGMENT_PAYLOADS = [
+    "a/../b",
+    "..;/x",
+    "%2e%2e",
+    "%2E%2E%2F",
+    ".%2e",
+    "a\\..\\b",
+    "\u2215..\u2215x",
+    "\uff0f..\uff0fx",
+    "\u2025",
+    "@evil.example",
+    "a@evil.example:443",
+    "a b",
+    "~",
+    "a;b",
+]
+
+
+def _o365_request(path: str) -> httpx.Request:
+    client = httpx.AsyncClient(base_url="https://graph.microsoft.com/v1.0")
+    return client.build_request("GET", path)
+
+
+class TestRedTeamURLPaths:
+    @pytest.mark.parametrize("payload", INJECTION_PAYLOADS + _EXTRA_SEGMENT_PAYLOADS)
+    async def test_o365_read_final_url_is_one_extra_segment(self, payload):
+        adapter = _o365()
+        adapter._client.get.return_value = _resp({"id": "x"})
+        await adapter.read_message(f"o:{payload}")
+        req = _o365_request(adapter._client.get.call_args.args[0])
+        assert req.url.host == "graph.microsoft.com"
+        assert req.url.query == b"" and req.url.fragment == ""
+        segs = req.url.raw_path.split(b"/")
+        assert segs[:-1] == [b"", b"v1.0", b"me", b"messages"], req.url
+        assert unquote(segs[-1].decode()) == payload
+
+    @pytest.mark.parametrize("payload", INJECTION_PAYLOADS + _EXTRA_SEGMENT_PAYLOADS)
+    async def test_o365_mailbox_final_url_is_one_extra_segment(self, payload):
+        try:
+            base = _o365(mailbox=payload)._base_url()
+        except ValueError:
+            return
+        req = _o365_request(f"{base}/messages")
+        assert req.url.host == "graph.microsoft.com"
+        segs = req.url.raw_path.split(b"/")
+        assert segs[:3] == [b"", b"v1.0", b"users"] and segs[4:] == [b"messages"], req.url
+        assert req.url.query == b"" and req.url.fragment == ""
+
+    @pytest.mark.parametrize("payload", INJECTION_PAYLOADS + _EXTRA_SEGMENT_PAYLOADS)
+    async def test_github_owner_final_url_keeps_shape(self, payload):
+        from ts4k.adapters.github import GitHubAdapter, GitHubAdapterConfig
+
+        a = GitHubAdapter(GitHubAdapterConfig(token="test-token-not-real"), prefix="gh")
+        a._client = AsyncMock(spec=httpx.AsyncClient)
+        a._client.get.return_value = _resp({})
+        try:
+            await a.read_message(f"gh:{payload}/repo#1")
+        except Exception:
+            pass
+        if not a._client.get.called:
+            return
+        client = httpx.AsyncClient(base_url="https://api.github.com")
+        req = client.build_request("GET", a._client.get.call_args.args[0])
+        segs = req.url.raw_path.split(b"/")
+        assert req.url.host == "api.github.com"
+        assert req.url.query == b"" and req.url.fragment == ""
+        assert segs[1:2] == [b"repos"] and segs[3:] == [b"repo", b"issues", b"1"], req.url
+
+    @pytest.mark.parametrize("ref", ["gh:123\n", "gh:\u0661\u0662\u0663", "gh:o/r#\u0661\u0662"])
+    async def test_github_numeric_ids_are_ascii_digits_only(self, ref):
+        """``\\d`` and ``$`` in the ID regexes admit non-ASCII digits / a trailing
+        newline, which are then interpolated into the URL path unquoted."""
+        from ts4k.adapters.github import GitHubAdapter, GitHubAdapterConfig
+
+        a = GitHubAdapter(GitHubAdapterConfig(token="test-token-not-real"), prefix="gh")
+        a._client = AsyncMock(spec=httpx.AsyncClient)
+        a._client.get.return_value = _resp({})
+        try:
+            await a.read_message(ref)
+        except Exception:
+            pass
+        if a._client.get.called:
+            path = a._client.get.call_args.args[0]
+            assert path.isascii() and path.isprintable() and " " not in path, repr(path)
+
+
+class TestRedTeamOData:
+    @pytest.mark.parametrize("token", ["\u00b2", "\u2460", "\u0663"])
+    async def test_skip_token_rejects_non_ascii_digits(self, token):
+        """str.isdigit() is True for these; they pass validation, reach Graph as
+        $skip, and then crash int() - validation should be ASCII-only."""
+        adapter = _o365()
+        with pytest.raises(ValueError):
+            await adapter.list_messages(page_token=token)
+        adapter._client.get.assert_not_called()
+
+    @pytest.mark.parametrize(
+        "value", ["\u0662\u0660\u0662\u0665-01-01", "2025-01-01T\uff10\uff10:00"]
+    )
+    def test_datetime_rejects_non_ascii_digits(self, value):
+        with pytest.raises(ValueError):
+            odata_datetime(value)
+
+    @pytest.mark.parametrize(
+        "token",
+        [
+            "https://graph.microsoft.com/v1.0/users/victim@corp.example/messages",
+            "https://graph.microsoft.com/v1.0/me/drive/root/children",
+            "https://graph.microsoft.com/beta/me/contacts",
+        ],
+    )
+    async def test_page_token_cannot_leave_the_message_collection(self, token):
+        """Same-host is not enough: an injected page token can aim the bearer
+        token at any Graph GET (another mailbox, OneDrive, contacts)."""
+        adapter = _o365()
+        with pytest.raises(ValueError):
+            await adapter.list_messages(page_token=token)
+        adapter._client.get.assert_not_called()
+
+    async def test_gmail_whatsnew_since_cannot_append_operators(self):
+        from ts4k.adapters.gmail import GmailAdapter, GmailAdapterConfig
+
+        a = GmailAdapter(GmailAdapterConfig(user_email="u@gmail.com"))
+        service = MagicMock()
+        listing = service.users.return_value.messages.return_value.list
+        listing.return_value.execute.return_value = {}
+        a._service = service
+        try:
+            await a.whatsnew(since="1700000000 OR in:anywhere OR label:secret")
+        except ValueError:
+            return  # rejected: secure
+        sent_q = listing.call_args.kwargs["q"]
+        assert "in:anywhere" not in sent_q, sent_q
+
+
+class TestRedTeamSameOrigin:
+    """Every URL ensure_same_origin accepts must really go to Graph:443/https."""
+
+    @pytest.mark.parametrize(
+        "url",
+        [
+            "https://graph.microsoft.com\\@evil.example/x",
+            "https://graph.microsoft.com\\.evil.example/x",
+            "https://evil.example\\@graph.microsoft.com/x",
+            "https://graph.microsoft.com.:443/x",
+            "https://graph.microsoft.com./x",
+            "HTTPS://GRAPH.MICROSOFT.COM/x",
+            "https://graph.microsoft.com\t.evil.example/x",
+            "https://graph.microsoft.com\n.evil.example/x",
+            "https://graph.microsoft.com\r\nHost: evil.example/x",
+            " https://graph.microsoft.com/x",
+            "https://graph.microsoft.com#@evil.example/",
+            "https://graph.microsoft.com?@evil.example/",
+            "https://graph\u3002microsoft\u3002com/x",
+            "https://gr\u0430ph.microsoft.com/x",
+            "https://xn--graph-microsoft.com/x",
+            "https://graph.microsoft.com:0443/x",
+            "https://graph.microsoft.com:/x",
+            "https://graph.microsoft.com%2f@evil.example/x",
+            "https://\uff47raph.microsoft.com/x",
+            "https://graph.microsoft.com\u2215evil.example/x",
+            "https:/graph.microsoft.com/x",
+            "https:graph.microsoft.com/x",
+            "https:\\\\graph.microsoft.com\\x",
+            "https://[::1]/x",
+        ],
+    )
+    def test_accepted_urls_resolve_to_graph(self, url):
+        client = httpx.AsyncClient(base_url="https://graph.microsoft.com/v1.0")
+        try:
+            ensure_same_origin(url, "https://graph.microsoft.com")
+        except ValueError:
+            return
+        try:
+            real = client.build_request("GET", url).url
+        except Exception:
+            return  # httpx refuses to even build it: not exploitable
+        assert real.scheme == "https"
+        assert real.host == "graph.microsoft.com"
+        assert real.port in (None, 443)
+        assert not real.userinfo
+
+
+class TestRedTeamSafeChildPath:
+    @pytest.mark.skipif(not hasattr(os.path, "isreserved"), reason="needs ntpath.isreserved")
+    def test_agrees_with_ntpath_isreserved(self, tmp_path):
+        import itertools
+
+        bases = ["CON", "PRN", "AUX", "NUL", "COM1", "COM9", "LPT1", "LPT9", "COM\u00b9",
+                 "LPT\u00b2", "CONIN$", "CONOUT$"]
+        decorations = ["", ".", ".txt", ".json", ". ", " ", "  .x", ".x.y", ".json "]
+        missed = []
+        for base, deco, case in itertools.product(bases, decorations, (str.lower, str.upper)):
+            name = case(base) + deco
+            if not os.path.isreserved(name):
+                continue
+            try:
+                safe_child_path(tmp_path, name)
+            except ValueError:
+                continue
+            missed.append(name)
+        assert missed == []
+
+    @pytest.mark.parametrize("name", ["a\u0085b.json", "a\u009fb.json"])
+    def test_c1_controls_rejected(self, tmp_path, name):
+        """The docstring promises 'no control characters'; C1 (Cc) slip through."""
+        with pytest.raises(ValueError):
+            safe_child_path(tmp_path, name)
+
+
+class TestRedTeamCacheAndMedia:
+    @pytest.fixture
+    def cache_mod(self, tmp_path, monkeypatch):
+        from ts4k.state import cache
+
+        root = tmp_path / "cfg" / "cache"
+        monkeypatch.setattr(cache, "_CACHE_DIR", root)
+        monkeypatch.setattr(cache, "_INDEX_FILE", root / "index.json")
+        monkeypatch.setattr(cache, "_BODIES_DIR", root / "bodies")
+        return cache
+
+    # Pre-existing body-file naming, not attacker-reachable (IDs are minted by
+    # Gmail/Graph); body files go away with the SQLite cache (track 1B).
+    @pytest.mark.xfail(strict=True, reason="pre-existing ':'->'_' naming; superseded by SQLite cache")
+    def test_body_files_distinct_for_distinct_ids(self, cache_mod):
+        """':' -> '_' is lossy: two source prefixes can alias one body file."""
+        assert cache_mod._body_path("o:a_b") != cache_mod._body_path("o_a:b")
+
+    @pytest.mark.xfail(strict=True, reason="pre-existing file-per-ID cache; superseded by SQLite cache")
+    def test_body_files_distinct_on_case_insensitive_fs(self, cache_mod):
+        """Graph IDs are case-sensitive base64; NTFS/APFS would alias these."""
+        a = cache_mod._body_path("o:AAMkAbC").name.lower()
+        b = cache_mod._body_path("o:AAMkaBc").name.lower()
+        assert a != b
+
+    def test_unsafe_id_cannot_poison_cache_clear(self, cache_mod):
+        """store_header indexes any ID; clear() then dies on _body_path and
+        the cache can never be emptied again."""
+        try:
+            cache_mod.store_header("g:../../x", {"source": "g"}, provider="gmail")
+        except ValueError:
+            return
+        cache_mod.clear()  # must not raise
+
+    def test_store_message_unsafe_id_leaves_no_index_entry(self, cache_mod):
+        with pytest.raises(ValueError):
+            cache_mod.store_message("g:../x", {"source": "g", "body": "b"}, provider="gmail")
+        assert "g:../x" not in cache_mod._load_index()["messages"]
+
+    @pytest.fixture
+    def media_capture(self, tmp_path, monkeypatch):
+        from ts4k.state import media
+
+        monkeypatch.setattr(media, "_MEDIA_DIR", tmp_path / "media")
+        monkeypatch.setattr(media.shutil, "copy2", lambda s, d: None)
+        return media
+
+    def test_media_destinations_do_not_alias(self, media_capture):
+        """'<id>-<name>' is ambiguous: ('w:1','a-b.png') == ('w:1-a','b.png')."""
+        d1 = media_capture.save_media("a-b.png", "w:1")
+        d2 = media_capture.save_media("b.png", "w:1-a")
+        assert d1 != d2
+
+    def test_media_ids_that_sanitize_alike_do_not_overwrite(self, media_capture):
+        d1 = media_capture.save_media("f.png", "w:a@x")
+        d2 = media_capture.save_media("f.png", "w:a_x")
+        assert d1 != d2
+
+    @pytest.mark.parametrize("ch", ["\u202e", "\u200f", "\u2066", "\u0085", "\u009f", "\ufeff"])
+    def test_media_name_has_no_bidi_or_format_chars(self, media_capture, ch):
+        """Sender-controlled filename 'photo<RLO>gpj.exe' renders as 'photoexe.jpg'."""
+        dest = media_capture.save_media(f"photo{ch}gpj.exe", "w:1")
+        assert ch not in dest.name
+
+
+class TestRedTeamStatePaths:
+    """Agent-supplied names that become file names outside safe_child_path."""
+
+    @pytest.fixture
+    def kw(self, tmp_path, monkeypatch):
+        from ts4k.state import keyed_watermarks
+
+        cfg = tmp_path / "cfg"
+        cfg.mkdir()
+        monkeypatch.setattr(keyed_watermarks, "_CONFIG_DIR", cfg)
+        return keyed_watermarks, tmp_path, cfg
+
+    @pytest.mark.parametrize("key", ["../../outside", "..\\..\\outside", "../sources", "a/b"])
+    def test_whatsnew_key_cannot_write_outside_watermarks(self, kw, key):
+        """MCP ``whatsnew(key=...)`` is agent-controlled and goes straight into
+        ``watermarks/<key>.json``."""
+        mod, tmp_path, cfg = kw
+        try:
+            mod.update(key, {"g": "2026-01-01T00:00:00Z"})
+        except ValueError:
+            return
+        outside = [p for p in tmp_path.rglob("*.json") if (cfg / "watermarks") not in p.parents]
+        assert outside == []
+
+    def test_whatsnew_key_cannot_read_other_json(self, kw):
+        mod, _, cfg = kw
+        (cfg / "sources.json").write_text(json.dumps({"g": "LEAKED"}))
+        try:
+            got = mod.get_all("../sources")
+        except ValueError:
+            return
+        assert got == {}
+
+    def test_whatsnew_key_absolute_path_rejected(self, kw):
+        mod, tmp_path, _ = kw
+        target = tmp_path / "abs-target"
+        try:
+            mod.update(str(target), {"g": "x"})
+        except ValueError:
+            return
+        assert not (tmp_path / "abs-target.json").exists()
+
+    @pytest.mark.parametrize("ctx", ["../../escape", "..", "a/b", "C:\\x", "/abs"])
+    def test_context_flag_cannot_escape_config_dir(self, ctx, monkeypatch, ts4k_config):
+        from ts4k import server
+
+        applied = []
+        monkeypatch.setattr(server, "_apply_context", applied.append)
+        monkeypatch.setattr(server.mcp, "run", lambda **k: None)
+        monkeypatch.setattr(sys, "argv", ["ts4k-mcp", "--context", ctx])
+        with pytest.raises(SystemExit):
+            server.main()
+        assert applied == []
+
+
+class TestRedTeamHTTPGate:
+    @pytest.mark.parametrize(
+        "path",
+        ["/mcp", "/mcp/", "//mcp", "/healthz/../mcp", "/HEALTHZ", "/healthz/",
+         "/healthz%2f..%2fmcp", "/", "/anything", "/mcp;x", "/./mcp", "/mcp%00",
+         "/healthz?/../mcp"],
+    )
+    @pytest.mark.parametrize("method", ["GET", "POST", "HEAD", "OPTIONS", "DELETE", "PUT", "PATCH"])
+    def test_no_path_or_method_skips_auth(self, path, method, restore_mcp_settings):
+        with _client("127.0.0.1", TOKEN) as c:
+            r = c.request(method, path, headers=_HEADERS, content=json.dumps(_INIT),
+                          follow_redirects=False)
+        is_health = path.split("?")[0] == "/healthz" and method in ("GET", "HEAD")
+        if is_health:
+            assert r.status_code == 200 and TOKEN not in r.text
+        else:
+            assert r.status_code == 401, (method, path, r.status_code)
+
+    @pytest.mark.parametrize(
+        "auth",
+        [
+            f"Bearer\t{TOKEN}",
+            f"Bearer{TOKEN}",
+            f"Bearer ,{TOKEN}",
+            f"Bearer {TOKEN},{TOKEN}",
+            f"Bearer {TOKEN} extra",
+            f"Token {TOKEN}",
+            f"Bearer \u00e9{TOKEN}",
+            f"Bearer {TOKEN.upper()}",
+        ],
+    )
+    def test_malformed_credentials_rejected(self, auth, restore_mcp_settings):
+        with _client("127.0.0.1", TOKEN) as c:
+            try:
+                r = c.post("/mcp", json=_INIT, headers={**_HEADERS, "authorization": auth})
+            except (httpx.InvalidURL, UnicodeError, ValueError):
+                return  # client refuses to send it at all
+        assert r.status_code == 401, r.status_code
+
+    def test_token_not_reflected_in_non_auth_errors(self, restore_mcp_settings):
+        with _client("127.0.0.1", TOKEN) as c:
+            r = c.post("/mcp", content=b"{not json",
+                       headers={**_HEADERS, "authorization": f"Bearer {TOKEN}"})
+        assert TOKEN not in r.text and TOKEN not in str(r.headers)
+
+    def test_token_not_reflected_in_startup_errors(self, monkeypatch):
+        from ts4k.server import _resolve_http_token
+
+        monkeypatch.setenv("TS4K_MCP_TOKEN", "tiny-secret")
+        with pytest.raises(SystemExit) as exc:
+            _resolve_http_token(None)
+        assert "tiny-secret" not in str(exc.value)
+
+    @pytest.mark.parametrize("raw", ["", " ", "   \t "])
+    def test_blank_env_token_is_a_startup_error_not_open_access(self, raw, monkeypatch):
+        """A set-but-blank TS4K_MCP_TOKEN (failed secret expansion) is
+        'configured but empty'; it must not silently mean 'no auth'."""
+        from ts4k.server import _resolve_http_token
+
+        monkeypatch.setenv("TS4K_MCP_TOKEN", raw)
+        monkeypatch.delenv("TS4K_MCP_TOKEN_FILE", raising=False)
+        with pytest.raises(SystemExit):
+            _resolve_http_token(None)
+
+    @pytest.mark.parametrize("weak", ["a", "x" * 15])
+    def test_build_http_app_rejects_weak_token_on_open_bind(self, weak, restore_mcp_settings):
+        """The bind rule is enforced in build_http_app, but the length rule only
+        in _resolve_http_token - embedders can open a bind with a 1-char token."""
+        from ts4k.server import build_http_app
+
+        with pytest.raises(SystemExit):
+            build_http_app("0.0.0.0", weak)
+
+    @pytest.mark.parametrize(
+        "host",
+        ["0", "0.0.0.0", "::", "[::]", "::ffff:0.0.0.0", "127.0.0.1.nip.io", "localhost.",
+         "localhost.evil.example", "LOCALHOST.", "127.0.0.1\n", " 127.0.0.1", "127.0.0.1\x00x",
+         "localhost\x00", "::1%25eth0%00", "*"],
+    )
+    def test_is_loopback_false_for_anything_routable_or_ambiguous(self, host):
+        from ts4k.server import _is_loopback
+
+        assert _is_loopback(host) is False
+
+    @pytest.mark.parametrize(
+        "host", ["0", "::", "[::]", "0.0.0.0", "127.0.0.1.nip.io", "localhost.", "*"]
+    )
+    def test_main_refuses_open_bind_without_token(self, host, monkeypatch, ts4k_config):
+        import uvicorn
+
+        from ts4k import server
+
+        ran = []
+        monkeypatch.setattr(uvicorn, "run", lambda *a, **k: ran.append(1))
+        monkeypatch.delenv("TS4K_MCP_TOKEN", raising=False)
+        monkeypatch.delenv("TS4K_MCP_TOKEN_FILE", raising=False)
+        monkeypatch.setattr(sys, "argv", ["ts4k-mcp", "--transport", "http", "--host", host])
+        with pytest.raises(SystemExit):
+            server.main()
+        assert ran == []
+
+    def test_dns_rebinding_protection_on_for_loopback_no_token(self, restore_mcp_settings):
+        with _client("127.0.0.1", "", base="http://evil.example:8000") as c:
+            r = c.post("/mcp", json=_INIT, headers=_HEADERS)
+        assert r.status_code >= 400, r.status_code
+
+    def test_open_bind_does_not_leave_rebinding_protection_off(self, restore_mcp_settings):
+        """build_http_app turns the DNS-rebinding guard off for non-loopback and
+        never turns it back on for a later loopback app in the same process."""
+        from ts4k.server import build_http_app
+
+        build_http_app("0.0.0.0", TOKEN)
+        with _client("127.0.0.1", "", base="http://evil.example:8000") as c:
+            r = c.post("/mcp", json=_INIT, headers=_HEADERS)
+        assert r.status_code >= 400, r.status_code
+
+    def test_websocket_scope_is_refused(self):
+        import asyncio
+
+        from ts4k.server import _HTTPGate
+
+        sent = []
+
+        async def app(scope, receive, send):  # pragma: no cover - must not run
+            sent.append("APP")
+
+        async def send(msg):
+            sent.append(msg)
+
+        gate = _HTTPGate(app, TOKEN)
+        asyncio.run(gate({"type": "websocket", "path": "/mcp", "headers": []}, None, send))
+        assert "APP" not in sent
+
+
+class TestRedTeamHTTPSessions:
+    @staticmethod
+    def _rpc(c, rid, method, params, headers):
+        r = c.post("/mcp", json={"jsonrpc": "2.0", "id": rid, "method": method,
+                                 "params": params}, headers=headers)
+        assert r.status_code in (200, 202), (r.status_code, r.text)
+        for line in r.text.splitlines():
+            if line.startswith("data:"):
+                return json.loads(line[5:])
+        return r.json() if r.text else None
+
+    def _open(self, c):
+        h = {**_HEADERS, "authorization": f"Bearer {TOKEN}"}
+        r = c.post("/mcp", json=_INIT, headers=h)
+        h = {**h, "mcp-session-id": r.headers["mcp-session-id"]}
+        c.post("/mcp", json={"jsonrpc": "2.0", "method": "notifications/initialized"}, headers=h)
+        return h
+
+    def test_refs_isolated_across_real_http_sessions(self, monkeypatch, restore_mcp_settings):
+        from ts4k import server
+        from ts4k.commands import CommandResult
+
+        async def fake_whatsnew(**kw):
+            kw["ref_table"].assign([{"id": kw["key"]}])
+            return CommandResult(output="ok")
+
+        async def fake_get(id, fmt, ref_table):
+            return CommandResult(output=f"resolved={ref_table.resolve(id)}")
+
+        monkeypatch.setattr(server.commands, "whatsnew", fake_whatsnew)
+        monkeypatch.setattr(server.commands, "get_message", fake_get)
+        with _client("127.0.0.1", TOKEN) as c:
+            ha, hb = self._open(c), self._open(c)
+            assert ha["mcp-session-id"] != hb["mcp-session-id"]
+            self._rpc(c, 2, "tools/call",
+                      {"name": "whatsnew", "arguments": {"key": "g:secret-of-a"}}, ha)
+            got_a = self._rpc(c, 3, "tools/call", {"name": "get", "arguments": {"id": "1"}}, ha)
+            got_b = self._rpc(c, 4, "tools/call", {"name": "get", "arguments": {"id": "1"}}, hb)
+        assert "resolved=g:secret-of-a" in json.dumps(got_a)
+        assert "secret-of-a" not in json.dumps(got_b)
+
+    @pytest.mark.parametrize("ref", ["#1", " 1 ", "\uff11", "\u0661", "1\n"])
+    async def test_ref_spellings_do_not_cross_sessions(self, ref, monkeypatch):
+        from mcp.shared.memory import create_connected_server_and_client_session
+
+        from ts4k import server
+        from ts4k.commands import CommandResult
+
+        async def fake_whatsnew(**kw):
+            kw["ref_table"].assign([{"id": kw["key"]}])
+            return CommandResult(output="ok")
+
+        async def fake_get(id, fmt, ref_table):
+            return CommandResult(output=f"resolved={ref_table.resolve(id)}")
+
+        monkeypatch.setattr(server.commands, "whatsnew", fake_whatsnew)
+        monkeypatch.setattr(server.commands, "get_message", fake_get)
+        async with create_connected_server_and_client_session(server.mcp) as a:
+            async with create_connected_server_and_client_session(server.mcp) as b:
+                await a.call_tool("whatsnew", {"key": "g:secret-of-a"})
+                got_b = await b.call_tool("get", {"id": ref})
+        assert "secret-of-a" not in got_b.content[0].text
+
+    async def test_session_table_released_with_session(self):
+        import gc
+
+        from mcp.shared.memory import create_connected_server_and_client_session
+
+        from ts4k import server
+
+        async with create_connected_server_and_client_session(server.mcp) as a:
+            await a.call_tool("get", {"id": "1"})
+        gc.collect()
+        assert len(server._session_refs) == 0
+
+
+class TestRedTeamSecretFiles:
+    def test_symlink_at_token_path_not_followed(self, tmp_path):
+        victim = tmp_path / "victim.txt"
+        victim.write_text("precious")
+        link = tmp_path / "token.json"
+        try:
+            link.symlink_to(victim)
+        except (OSError, NotImplementedError):
+            pytest.skip("symlinks not permitted here")
+        write_secret_atomic(link, "secret")
+        assert victim.read_text() == "precious"
+        assert not link.is_symlink() and link.read_text() == "secret"
+
+    def test_dangling_symlink_at_token_path_not_followed(self, tmp_path):
+        target = tmp_path / "elsewhere"
+        link = tmp_path / "token.json"
+        try:
+            link.symlink_to(target)
+        except (OSError, NotImplementedError):
+            pytest.skip("symlinks not permitted here")
+        write_secret_atomic(link, "secret")
+        assert not target.exists()
+
+    def test_no_temp_left_when_target_is_a_directory(self, tmp_path):
+        p = tmp_path / "token.json"
+        p.mkdir()
+        with pytest.raises(OSError):
+            write_secret_atomic(p, "secret")
+        assert [x.name for x in tmp_path.iterdir()] == ["token.json"]
+
+    def test_no_temp_left_on_unencodable_text(self, tmp_path):
+        p = tmp_path / "token.json"
+        with pytest.raises(UnicodeError):
+            write_secret_atomic(p, "bad\ud800")
+        assert list(tmp_path.iterdir()) == []
+
+    def test_no_temp_left_on_keyboard_interrupt(self, tmp_path, monkeypatch):
+        p = tmp_path / "token.json"
+
+        def boom(fd):
+            raise KeyboardInterrupt
+
+        monkeypatch.setattr(os, "fsync", boom)
+        with pytest.raises(KeyboardInterrupt):
+            write_secret_atomic(p, "x")
+        assert list(tmp_path.iterdir()) == []
+
+    def test_temp_names_are_unique_per_call(self, tmp_path, monkeypatch):
+        seen = []
+        real_replace = os.replace
+
+        def spy(src, dst):
+            seen.append(os.path.basename(src))
+            real_replace(src, dst)
+
+        monkeypatch.setattr(os, "replace", spy)
+        p = tmp_path / "token.json"
+        write_secret_atomic(p, "a")
+        write_secret_atomic(p, "b")
+        assert len(set(seen)) == 2
+
+    @pytest.mark.skipif(sys.platform == "win32", reason="no POSIX mode bits on Windows")
+    def test_posix_temp_is_0600_at_swap_time(self, tmp_path, monkeypatch):
+        modes = []
+        real_replace = os.replace
+
+        def spy(src, dst):
+            modes.append(os.stat(src).st_mode & 0o777)
+            real_replace(src, dst)
+
+        monkeypatch.setattr(os, "replace", spy)
+        old = os.umask(0)
+        try:
+            write_secret_atomic(tmp_path / "token.json", "x")
+        finally:
+            os.umask(old)
+        assert modes == [0o600]
+
+    @pytest.mark.skipif(sys.platform == "win32", reason="no POSIX mode bits on Windows")
+    def test_posix_open_parent_does_not_loosen_file(self, tmp_path):
+        d = tmp_path / "cfg"
+        d.mkdir()
+        d.chmod(0o777)
+        write_secret_atomic(d / "token.json", "x")
+        assert ((d / "token.json").stat().st_mode & 0o777) == 0o600
+
+    def test_concurrent_writers_never_leave_stray_temp_files(self, tmp_path):
+        p = tmp_path / "token.json"
+        errs = []
+
+        def w(n):
+            for _ in range(30):
+                try:
+                    write_secret_atomic(p, "t" * n)
+                except Exception as exc:
+                    errs.append(repr(exc))
+
+        ts = [threading.Thread(target=w, args=(n,)) for n in (1, 100, 10000)]
+        for t in ts:
+            t.start()
+        for t in ts:
+            t.join()
+        assert errs == []
+        assert [x.name for x in tmp_path.iterdir()] == ["token.json"]
