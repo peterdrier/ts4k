@@ -57,6 +57,8 @@ import os
 from pathlib import Path
 from typing import Any
 
+from ts4k.state._lock import locked
+
 _CONFIG_DIR = Path(os.environ.get("TS4K_CONFIG_DIR", "~/.config/ts4k")).expanduser()
 _SOURCES_FILE = _CONFIG_DIR / "sources.json"
 
@@ -115,6 +117,7 @@ def prefixes() -> list[str]:
     return list(_load().keys())
 
 
+@locked(lambda: _SOURCES_FILE)
 def add(prefix: str, *, provider: str, **kwargs: Any) -> dict[str, Any]:
     """Add or update a source.  Returns the saved config for this prefix."""
     prefix = prefix.strip()
@@ -126,6 +129,7 @@ def add(prefix: str, *, provider: str, **kwargs: Any) -> dict[str, Any]:
     return entry
 
 
+@locked(lambda: _SOURCES_FILE)
 def update_fields(prefix: str, **fields: Any) -> dict[str, Any] | None:
     """Update individual fields on an existing source, leaving the rest alone.
 
@@ -139,6 +143,7 @@ def update_fields(prefix: str, **fields: Any) -> dict[str, Any] | None:
     return data[prefix]
 
 
+@locked(lambda: _SOURCES_FILE)
 def set_note(prefix: str, note: str) -> dict[str, Any] | None:
     """Set or clear the free-text ``note`` field on an existing source.
 
@@ -158,6 +163,7 @@ def set_note(prefix: str, note: str) -> dict[str, Any] | None:
     return data[prefix]
 
 
+@locked(lambda: _SOURCES_FILE)
 def remove(prefix: str) -> bool:
     """Remove a source.  Returns True if it existed."""
     data = _load()
@@ -168,6 +174,7 @@ def remove(prefix: str) -> bool:
     return True
 
 
+@locked(lambda: _SOURCES_FILE)
 def clear() -> None:
     """Remove all sources."""
     if _SOURCES_FILE.exists():
