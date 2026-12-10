@@ -2,10 +2,11 @@
 
 from __future__ import annotations
 
+import asyncio
 import logging
 from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Any
 
 from ts4k.adapters.caldav_cal import CaldavAdapter, CaldavAdapterConfig
 from ts4k.adapters.gcal import GcalAdapter, GcalAdapterConfig
@@ -60,24 +61,36 @@ async def _cal_fetch_events(
     if not prefixes:
         return []
 
-    all_events: list[dict] = []
-    errors: list[str] = []
-    attempted = 0
-    for pfx, cfg in prefixes:
-        adapter = _make_adapter(pfx, cfg)
-        if adapter is None:
-            continue
-        attempted += 1
+    async def _fetch(pfx: str, adapter: Any) -> tuple[list[dict], str | None]:
+        # A failing source is logged and reported, never fatal to the others.
         try:
             async with adapter:
                 events = await adapter.list_events(
                     time_min=time_min, time_max=time_max,
                     count=count + _CAL_ALL_DAY_MARGIN,
                 )
-                all_events.extend(events)
+            return events, None
         except Exception as exc:
             logger.warning("[%s] calendar adapter failed: %s", pfx, exc)
-            errors.append(f"[{pfx}] {exc}")
+            return [], f"[{pfx}] {exc}"
+
+    adapters = []
+    for pfx, cfg in prefixes:
+        adapter = _make_adapter(pfx, cfg)
+        if adapter is not None:
+            adapters.append((pfx, adapter))
+    attempted = len(adapters)
+
+    # Sources are fetched concurrently; gather keeps source order, so the
+    # merged list (and the error text) is deterministic.
+    all_events: list[dict] = []
+    errors: list[str] = []
+    for events, error in await asyncio.gather(
+        *(_fetch(pfx, adapter) for pfx, adapter in adapters)
+    ):
+        all_events.extend(events)
+        if error:
+            errors.append(error)
 
     if source and attempted and len(errors) == attempted:
         raise RuntimeError("; ".join(errors))

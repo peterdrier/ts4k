@@ -385,12 +385,68 @@ async def manage_message(
         except Exception as e:
             return f"Error listing labels: {e}"
 
-    results = []
     thread_calls: dict[tuple[str, str], tuple[str, dict]] = {}
-    for mid in ids:
+
+    async def _apply(adapter: Any, prefix: str, cfg: dict[str, Any], mid: str) -> str:
+        if thread:
+            if action in ("label", "unlabel") and not label:
+                return f"{mid}: error — --label required"
+            tid = await _thread_id_for(
+                adapter, mid, mailbox=_mailbox_identity(cfg)
+            )
+            key = (prefix, tid)
+            if key in thread_calls:
+                first_mid, prev_r = thread_calls[key]
+                return (
+                    f"{mid}: {prev_r.get('status', 'ok')} "
+                    f"(same thread as {first_mid}, already {action}ed)"
+                )
+            r = await adapter.modify_thread(tid, action, label)
+            thread_calls[key] = (mid, r)
+        elif action == "archive":
+            r = await adapter.archive_message(mid)
+        elif action == "unarchive":
+            r = await adapter.unarchive_message(mid)
+        elif action == "label":
+            if not label:
+                return f"{mid}: error — --label required"
+            r = await adapter.label_message(mid, label)
+        elif action == "unlabel":
+            if not label:
+                return f"{mid}: error — --label required"
+            r = await adapter.unlabel_message(mid, label)
+        elif action == "read":
+            r = await adapter.mark_read(mid)
+        elif action == "unread":
+            r = await adapter.mark_unread(mid)
+        elif action == "trash":
+            r = await adapter.trash_message(mid)
+        elif action == "move":
+            if not folder:
+                return f"{mid}: error — --folder required"
+            r = await adapter.move_to_folder(mid, folder)
+        else:
+            return f"{mid}: error — unknown action {action!r}"
+        return f"{mid}: {r.get('status', 'ok')}"
+
+    def _error(mid: str, prefix: str, e: Exception) -> str:
+        if isinstance(e, PermissionError):
+            return f"{mid}: {e}"
+        if isinstance(e, NotImplementedError) and thread:
+            return (
+                f"{mid}: error — thread operations not supported for "
+                f"source {prefix!r} (Gmail only)"
+            )
+        return f"{mid}: error — {e}"
+
+    # Output keeps input order; the work is grouped by source so each
+    # adapter connects once per batch rather than once per message.
+    results: list[str | None] = [None] * len(ids)
+    groups: dict[str, list[tuple[int, str]]] = {}
+    for i, mid in enumerate(ids):
         prefix = mid.split(":")[0] if ":" in mid else None
         if not prefix:
-            results.append(f"{mid}: error — missing source prefix")
+            results[i] = f"{mid}: error — missing source prefix"
             continue
 
         if dry_run:
@@ -400,78 +456,36 @@ async def manage_message(
             if folder:
                 detail += f" folder={folder}"
             scope = " (whole thread)" if thread else ""
-            results.append(f"{mid}: would {action}{scope}{detail}")
+            results[i] = f"{mid}: would {action}{scope}{detail}"
             continue
 
+        groups.setdefault(prefix, []).append((i, mid))
+
+    for prefix, group in groups.items():
         cfg = sources.get(prefix)
         if not cfg:
-            results.append(f"{mid}: error — unknown source {prefix!r}")
+            for i, mid in group:
+                results[i] = f"{mid}: error — unknown source {prefix!r}"
             continue
 
         adapter = _make_adapter(prefix, cfg)
         if not adapter:
-            results.append(f"{mid}: error — failed to create adapter")
+            for i, mid in group:
+                results[i] = f"{mid}: error — failed to create adapter"
             continue
 
         try:
             async with adapter:
-                if thread:
-                    if action in ("label", "unlabel") and not label:
-                        results.append(f"{mid}: error — --label required")
-                        continue
-                    tid = await _thread_id_for(
-                        adapter, mid, mailbox=_mailbox_identity(cfg)
-                    )
-                    key = (prefix, tid)
-                    if key in thread_calls:
-                        first_mid, prev_r = thread_calls[key]
-                        results.append(
-                            f"{mid}: {prev_r.get('status', 'ok')} "
-                            f"(same thread as {first_mid}, already {action}ed)"
-                        )
-                        continue
-                    r = await adapter.modify_thread(tid, action, label)
-                    thread_calls[key] = (mid, r)
-                elif action == "archive":
-                    r = await adapter.archive_message(mid)
-                elif action == "unarchive":
-                    r = await adapter.unarchive_message(mid)
-                elif action == "label":
-                    if not label:
-                        results.append(f"{mid}: error — --label required")
-                        continue
-                    r = await adapter.label_message(mid, label)
-                elif action == "unlabel":
-                    if not label:
-                        results.append(f"{mid}: error — --label required")
-                        continue
-                    r = await adapter.unlabel_message(mid, label)
-                elif action == "read":
-                    r = await adapter.mark_read(mid)
-                elif action == "unread":
-                    r = await adapter.mark_unread(mid)
-                elif action == "trash":
-                    r = await adapter.trash_message(mid)
-                elif action == "move":
-                    if not folder:
-                        results.append(f"{mid}: error — --folder required")
-                        continue
-                    r = await adapter.move_to_folder(mid, folder)
-                else:
-                    results.append(f"{mid}: error — unknown action {action!r}")
-                    continue
-                results.append(f"{mid}: {r.get('status', 'ok')}")
-        except PermissionError as e:
-            results.append(f"{mid}: {e}")
-        except NotImplementedError as e:
-            if thread:
-                results.append(
-                    f"{mid}: error — thread operations not supported for "
-                    f"source {prefix!r} (Gmail only)"
-                )
-            else:
-                results.append(f"{mid}: error — {e}")
+                for i, mid in group:
+                    try:
+                        results[i] = await _apply(adapter, prefix, cfg, mid)
+                    except Exception as e:
+                        results[i] = _error(mid, prefix, e)
         except Exception as e:
-            results.append(f"{mid}: error — {e}")
+            # Connect (or disconnect) failed: every unfinished message in
+            # this source's group reports it.
+            for i, mid in group:
+                if results[i] is None:
+                    results[i] = _error(mid, prefix, e)
 
-    return "\n".join(results)
+    return "\n".join(r for r in results if r is not None)
