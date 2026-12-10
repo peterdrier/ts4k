@@ -20,6 +20,7 @@ from google_auth_oauthlib.flow import InstalledAppFlow
 from googleapiclient.discovery import build
 
 from ts4k.auth.health import TokenHealth
+from ts4k.state._io import write_secret_atomic
 
 logger = logging.getLogger(__name__)
 
@@ -123,7 +124,7 @@ def validate_token(
         try:
             creds.refresh(Request())
             # Persist refreshed token
-            token_file.write_text(creds.to_json())
+            write_secret_atomic(token_file, creds.to_json())
             return TokenHealth(
                 status="ok",
                 expiry=creds.expiry,
@@ -232,8 +233,7 @@ def get_credentials(
     if creds and creds.expired and creds.refresh_token:
         try:
             creds.refresh(Request())
-            token_file.parent.mkdir(parents=True, exist_ok=True)
-            token_file.write_text(creds.to_json())
+            write_secret_atomic(token_file, creds.to_json())
             logger.info("Refreshed token for %s", email)
             return creds
         except Exception as exc:
@@ -302,8 +302,7 @@ def get_credentials(
     import json
     token_data = json.loads(creds.to_json())
     token_data["scopes"] = list(granted_now)
-    token_file.parent.mkdir(parents=True, exist_ok=True)
-    token_file.write_text(json.dumps(token_data))
+    write_secret_atomic(token_file, json.dumps(token_data))
     logger.info("Saved new token for %s at %s", email, token_file)
     return creds
 

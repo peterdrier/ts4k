@@ -13,6 +13,7 @@ import httpx
 
 from ts4k.adapters.base import BaseAdapter
 from ts4k.core.levels import AccessLevel, check_level, parse_level, scopes_for
+from ts4k.core.safe import ensure_same_origin, quote_path_segment
 from ts4k.core.tz import to_utc_iso
 
 logger = logging.getLogger(__name__)
@@ -193,7 +194,7 @@ class O365CalAdapter(BaseAdapter):
         cal_id = self._config.calendar_id
         if cal_id in ("default", "primary", ""):
             return "/me"
-        return f"/me/calendars/{cal_id}"
+        return f"/me/calendars/{quote_path_segment(cal_id)}"
 
     # -- Calendar methods --------------------------------------------------
 
@@ -219,6 +220,8 @@ class O365CalAdapter(BaseAdapter):
         while len(raw_events) < count:
             if next_link:
                 client = self._require_client()
+                # Never send the bearer token anywhere but Graph.
+                ensure_same_origin(next_link, "https://graph.microsoft.com")
                 resp = await client.get(next_link, headers=headers)
                 resp.raise_for_status()
                 data = resp.json()
@@ -287,7 +290,7 @@ class O365CalAdapter(BaseAdapter):
     async def read_event(self, event_id: str) -> dict:
         """Fetch full detail for a single event."""
         raw_id = self._strip_prefix(event_id)
-        event = await self._get(f"/me/events/{raw_id}", headers=_UTC_PREFER)
+        event = await self._get(f"/me/events/{quote_path_segment(raw_id)}", headers=_UTC_PREFER)
 
         base = self._normalize_event(event)
 
@@ -427,7 +430,7 @@ class O365CalAdapter(BaseAdapter):
             else:
                 body["end"] = {"dateTime": e, "timeZone": self._config.timezone}
 
-        event = await self._patch(f"/me/events/{raw_id}", json=body)
+        event = await self._patch(f"/me/events/{quote_path_segment(raw_id)}", json=body)
         return self._normalize_event(event)
 
     _RSVP_ENDPOINTS = {
@@ -446,7 +449,7 @@ class O365CalAdapter(BaseAdapter):
             raise ValueError(f"Invalid RSVP status: {status!r}")
 
         # POST returns 202 with empty body — don't parse JSON
-        await self._post(f"/me/events/{raw_id}/{endpoint}", json={"sendResponse": True})
+        await self._post(f"/me/events/{quote_path_segment(raw_id)}/{endpoint}", json={"sendResponse": True})
 
         # Re-fetch to return updated normalized event
         return await self.read_event(event_id)

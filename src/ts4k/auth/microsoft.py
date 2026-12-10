@@ -20,7 +20,7 @@ import httpx
 import msal
 
 from ts4k.auth.health import TokenHealth
-from ts4k.state._io import safe_write_text
+from ts4k.state._io import write_secret_atomic
 
 logger = logging.getLogger(__name__)
 
@@ -267,7 +267,7 @@ def _persist_cache(cache: msal.SerializableTokenCache, cache_file: Path) -> None
     O365 source down at once (ts4k#104).
     """
     if cache.has_state_changed:
-        safe_write_text(cache_file, cache.serialize())
+        write_secret_atomic(cache_file, cache.serialize())
 
 
 def build_graph_client(

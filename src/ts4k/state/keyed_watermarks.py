@@ -26,7 +26,10 @@ def _wm_dir() -> Path:
 
 
 def _key_file(key: str) -> Path:
-    return _wm_dir() / f"{key}.json"
+    # *key* comes from the agent (MCP ``whatsnew``): "../sources" must not
+    # reach sources.json.
+    from ts4k.core.safe import safe_child_path
+    return safe_child_path(_wm_dir(), f"{key}.json")
 
 
 def _load(key: str) -> dict[str, str]:

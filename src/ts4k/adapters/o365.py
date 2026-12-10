@@ -37,6 +37,20 @@ from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any
+from urllib.parse import unquote, urlsplit
+
+from ts4k.core.safe import (
+    ensure_same_origin,
+    escape_kql,
+    escape_odata_string,
+    odata_datetime,
+    quote_path_segment,
+    search_term,
+)
+
+# Pagination links are only ever followed on Graph itself (see
+# ``ensure_same_origin``) — they carry the client's bearer token.
+_GRAPH_ORIGIN = "https://graph.microsoft.com"
 
 import httpx
 
@@ -193,7 +207,7 @@ def _message_to_dict(data: dict, prefix: str) -> dict:
 def _build_sender_filter(sender: str | None) -> str | None:
     """Build a Graph API ``$filter`` clause for exact sender match."""
     if sender:
-        return f"from/emailAddress/address eq '{sender}'"
+        return f"from/emailAddress/address eq '{escape_odata_string(sender)}'"
     return None
 
 
@@ -204,7 +218,7 @@ def _build_domain_search(domain: str | None) -> str | None:
     so domain filtering must use KQL ``$search`` instead of ``$filter``.
     """
     if domain:
-        return f'"from:@{domain}"'
+        return f'"from:@{escape_kql(search_term(domain, "domain"))}"'
     return None
 
 
@@ -230,7 +244,7 @@ class O365Adapter(BaseAdapter):
         Returns ``/me`` for personal mailbox, ``/users/{mailbox}`` for shared.
         """
         if self._config.mailbox:
-            return f"/users/{self._config.mailbox}"
+            return f"/users/{quote_path_segment(self._config.mailbox)}"
         return "/me"
 
     # -- Lifecycle ----------------------------------------------------------
@@ -332,7 +346,7 @@ class O365Adapter(BaseAdapter):
             return results
 
         # Standard path: $filter for time + optional sender
-        filter_parts = [f"receivedDateTime ge {since}"]
+        filter_parts = [f"receivedDateTime ge {odata_datetime(since)}"]
         sender_filter = _build_sender_filter(sender)
         if sender_filter:
             filter_parts.append(sender_filter)
@@ -363,6 +377,7 @@ class O365Adapter(BaseAdapter):
             next_link = data.get("@odata.nextLink")
             if not next_link:
                 break
+            ensure_same_origin(next_link, _GRAPH_ORIGIN)
             if headers:
                 resp = await client.get(next_link, headers=headers)
             else:
@@ -390,6 +405,12 @@ class O365Adapter(BaseAdapter):
         if use_next_link:
             # @odata.nextLink is a complete URL — call it as-is.
             client = self._require_client()
+            # The token may come from the agent: never send the bearer
+            # token anywhere but this mailbox's message collection on Graph.
+            ensure_same_origin(page_token, _GRAPH_ORIGIN)
+            expected = unquote(f"/v1.0{self._base_url()}/messages").lower()
+            if unquote(urlsplit(page_token).path).lower() != expected:
+                raise ValueError(f"page token is not a link for this mailbox: {page_token!r}")
             headers = {"ConsistencyLevel": "eventual"}
             resp = await client.get(page_token, headers=headers)
             resp.raise_for_status()
@@ -402,6 +423,8 @@ class O365Adapter(BaseAdapter):
             }
 
             if page_token:
+                if not (page_token.isascii() and page_token.isdigit()):
+                    raise ValueError(f"invalid page token: {page_token!r}")
                 params["$skip"] = page_token
 
             # Sender-only filter via $filter (exact match). Graph permits
@@ -425,11 +448,15 @@ class O365Adapter(BaseAdapter):
             # free-text query therefore folds into the KQL string instead of
             # using $filter.
             if query and sender:
-                params["$search"] = f'"from:{sender} {query}"'
+                params["$search"] = (
+                    f'"from:{escape_kql(search_term(sender, "sender"))} {escape_kql(query)}"'
+                )
             elif query and domain_search:
-                params["$search"] = f'"from:@{domain} {query}"'
+                params["$search"] = (
+                    f'"from:@{escape_kql(search_term(domain, "domain"))} {escape_kql(query)}"'
+                )
             elif query:
-                params["$search"] = f'"{query}"'
+                params["$search"] = f'"{escape_kql(query)}"'
             elif domain_search:
                 params["$search"] = domain_search
 
@@ -468,7 +495,7 @@ class O365Adapter(BaseAdapter):
         params = {"$select": _READ_SELECT}
 
         data = await self._get(
-            f"{self._base_url()}/messages/{raw_id}", params
+            f"{self._base_url()}/messages/{quote_path_segment(raw_id)}", params
         )
         return _message_to_dict(data, self.source_prefix)
 
@@ -482,7 +509,7 @@ class O365Adapter(BaseAdapter):
         raw_id = _strip_prefix(thread_id, self.source_prefix)
 
         params = {
-            "$filter": f"conversationId eq '{raw_id}'",
+            "$filter": f"conversationId eq '{escape_odata_string(raw_id)}'",
             "$select": _READ_SELECT,
         }
         # $filter on conversationId requires ConsistencyLevel and is
@@ -573,7 +600,7 @@ class O365Adapter(BaseAdapter):
         self._check_modify("archive")
         raw_id = _strip_prefix(msg_id, self.source_prefix)
         await self._post(
-            f"{self._base_url()}/messages/{raw_id}/move",
+            f"{self._base_url()}/messages/{quote_path_segment(raw_id)}/move",
             json={"destinationId": "archive"},
         )
         return {"id": f"{self._prefix}:{raw_id}", "status": "archived"}
@@ -582,7 +609,7 @@ class O365Adapter(BaseAdapter):
         self._check_modify("unarchive")
         raw_id = _strip_prefix(msg_id, self.source_prefix)
         await self._post(
-            f"{self._base_url()}/messages/{raw_id}/move",
+            f"{self._base_url()}/messages/{quote_path_segment(raw_id)}/move",
             json={"destinationId": "inbox"},
         )
         return {"id": f"{self._prefix}:{raw_id}", "status": "unarchived"}
@@ -591,7 +618,7 @@ class O365Adapter(BaseAdapter):
         self._check_modify("mark_read")
         raw_id = _strip_prefix(msg_id, self.source_prefix)
         await self._patch(
-            f"{self._base_url()}/messages/{raw_id}",
+            f"{self._base_url()}/messages/{quote_path_segment(raw_id)}",
             json={"isRead": True},
         )
         return {"id": f"{self._prefix}:{raw_id}", "status": "marked_read"}
@@ -600,7 +627,7 @@ class O365Adapter(BaseAdapter):
         self._check_modify("mark_unread")
         raw_id = _strip_prefix(msg_id, self.source_prefix)
         await self._patch(
-            f"{self._base_url()}/messages/{raw_id}",
+            f"{self._base_url()}/messages/{quote_path_segment(raw_id)}",
             json={"isRead": False},
         )
         return {"id": f"{self._prefix}:{raw_id}", "status": "marked_unread"}
@@ -611,14 +638,14 @@ class O365Adapter(BaseAdapter):
         raw_id = _strip_prefix(msg_id, self.source_prefix)
         # Get current categories, then add
         msg = await self._get(
-            f"{self._base_url()}/messages/{raw_id}",
+            f"{self._base_url()}/messages/{quote_path_segment(raw_id)}",
             {"$select": "categories"},
         )
         categories = list(msg.get("categories", []))
         if label not in categories:
             categories.append(label)
         await self._patch(
-            f"{self._base_url()}/messages/{raw_id}",
+            f"{self._base_url()}/messages/{quote_path_segment(raw_id)}",
             json={"categories": categories},
         )
         return {"id": f"{self._prefix}:{raw_id}", "status": "labeled", "label": label}
@@ -628,12 +655,12 @@ class O365Adapter(BaseAdapter):
         self._check_modify("uncategorize")
         raw_id = _strip_prefix(msg_id, self.source_prefix)
         msg = await self._get(
-            f"{self._base_url()}/messages/{raw_id}",
+            f"{self._base_url()}/messages/{quote_path_segment(raw_id)}",
             {"$select": "categories"},
         )
         categories = [c for c in msg.get("categories", []) if c != label]
         await self._patch(
-            f"{self._base_url()}/messages/{raw_id}",
+            f"{self._base_url()}/messages/{quote_path_segment(raw_id)}",
             json={"categories": categories},
         )
         return {"id": f"{self._prefix}:{raw_id}", "status": "unlabeled", "label": label}
@@ -642,7 +669,7 @@ class O365Adapter(BaseAdapter):
         """Find a folder ID by name, optionally creating it."""
         data = await self._get(
             f"{self._base_url()}/mailFolders",
-            {"$filter": f"displayName eq '{folder_name.replace(chr(39), chr(39)*2)}'"},
+            {"$filter": f"displayName eq '{escape_odata_string(folder_name)}'"},
         )
         folders = data.get("value", [])
         if folders:
@@ -661,7 +688,7 @@ class O365Adapter(BaseAdapter):
         raw_id = _strip_prefix(msg_id, self.source_prefix)
         folder_id = await self._resolve_folder_id(folder_name, create=True)
         await self._post(
-            f"{self._base_url()}/messages/{raw_id}/move",
+            f"{self._base_url()}/messages/{quote_path_segment(raw_id)}/move",
             json={"destinationId": folder_id},
         )
         return {"id": f"{self._prefix}:{raw_id}", "status": "moved", "folder": folder_name}
@@ -670,7 +697,7 @@ class O365Adapter(BaseAdapter):
         self._check_modify("trash")
         raw_id = _strip_prefix(msg_id, self.source_prefix)
         await self._post(
-            f"{self._base_url()}/messages/{raw_id}/move",
+            f"{self._base_url()}/messages/{quote_path_segment(raw_id)}/move",
             json={"destinationId": "deleteditems"},
         )
         return {"id": f"{self._prefix}:{raw_id}", "status": "trashed"}
@@ -705,7 +732,7 @@ class O365Adapter(BaseAdapter):
             raw_id = _strip_prefix(reply_to_message_id, self.source_prefix)
             comment = "<br>".join(html.escape(body).splitlines())
             result = await self._post(
-                f"{self._base_url()}/messages/{raw_id}/createReply",
+                f"{self._base_url()}/messages/{quote_path_segment(raw_id)}/createReply",
                 json={"message": {"toRecipients": recipients}, "comment": comment},
             )
         else:
