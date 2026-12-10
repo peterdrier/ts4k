@@ -8,3 +8,4 @@ build/
 .env
 .worktrees/
 uv.lock
+.venv/
