@@ -1,0 +1,15 @@
+.git
+.venv
+.claude
+.worktrees
+**/__pycache__
+*.pyc
+*.egg-info
+.pytest_cache
+build
+dist
+tests
+docs
+config
+secrets
+.env
