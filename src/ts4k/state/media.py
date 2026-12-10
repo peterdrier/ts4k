@@ -13,6 +13,8 @@ import re
 import shutil
 from pathlib import Path
 
+from ts4k.core.safe import safe_child_path
+
 _CONFIG_DIR = Path(os.environ.get("TS4K_CONFIG_DIR", "~/.config/ts4k")).expanduser()
 _MEDIA_DIR = _CONFIG_DIR / "media"
 
@@ -20,6 +22,7 @@ _MEDIA_DIR = _CONFIG_DIR / "media"
 # drive-letter colons) is mapped to "_" so a crafted message ID can't
 # steer the destination path outside the media directory.
 _UNSAFE_ID_CHARS = re.compile(r"[^A-Za-z0-9._-]")
+_UNSAFE_NAME_CHARS = re.compile(r'[\x00-\x1f\x7f<>:"/\\|?*]')
 
 
 def media_dir() -> Path:
@@ -44,10 +47,12 @@ def save_media(src_path: str, msg_id: str) -> Path:
     """
     src = Path(src_path)
     safe_id = _UNSAFE_ID_CHARS.sub("_", msg_id)
+    # The filename comes from the bridge (i.e. the sender): drop characters
+    # that mean something to a filesystem — ":" would open an NTFS
+    # alternate data stream, control characters have no place in a name.
+    safe_name = _UNSAFE_NAME_CHARS.sub("_", src.name).rstrip(". ") or "file"
     media_root = media_dir()
-    dest = (media_root / f"{safe_id}-{src.name}").resolve()
-    if not dest.is_relative_to(media_root.resolve()):
-        raise ValueError(f"unsafe media id: {msg_id!r}")
+    dest = safe_child_path(media_root, f"{safe_id}-{safe_name}").resolve()
     shutil.copy2(src, dest)
     if os.name != "nt":
         os.chmod(dest, 0o600)

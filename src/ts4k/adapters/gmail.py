@@ -27,6 +27,7 @@ from pathlib import Path
 from typing import Any
 
 from ts4k.adapters.base import BaseAdapter
+from ts4k.core.safe import search_term
 
 logger = logging.getLogger(__name__)
 
@@ -427,10 +428,12 @@ class GmailAdapter(BaseAdapter):
         parts = []
         if query:
             parts.append(query)
+        # A sender/domain is one search token; whitespace or quotes in it
+        # would append operators of their own and widen the search.
         if sender:
-            parts.append(f"from:{sender}")
+            parts.append(f"from:{search_term(sender, 'sender')}")
         elif domain:
-            parts.append(f"from:@{domain}")
+            parts.append(f"from:@{search_term(domain, 'domain')}")
         effective_query = " ".join(parts) if parts else "in:inbox"
 
         # Step 1: Get message IDs.

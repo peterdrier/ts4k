@@ -77,8 +77,10 @@ def _save_index(data: dict[str, Any]) -> None:
 
 def _body_path(msg_id: str) -> Path:
     """Return the file path for a cached body, using URL-safe ID."""
+    from ts4k.core.safe import safe_child_path
     safe = msg_id.replace(":", "_")
-    return _BODIES_DIR / f"{safe}.json"
+    # Raises ValueError for IDs that would leave bodies/ (``g:../../x``).
+    return safe_child_path(_BODIES_DIR, f"{safe}.json")
 
 
 def _is_current(entry: dict) -> bool:
