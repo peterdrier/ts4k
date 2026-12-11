@@ -19,7 +19,7 @@ def _assert_owner_only(path: Path) -> None:
     there the write must simply have succeeded (no POSIX-only call crashed)."""
     assert path.is_file()
     if sys.platform != "win32":
-        _assert_owner_only(path)
+        assert (path.stat().st_mode & 0o777) == 0o600
 
 
 def test_path_layout(tmp_path: Path):

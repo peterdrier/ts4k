@@ -1160,7 +1160,8 @@ class TestRedTeamCacheAndMedia:
         from ts4k.state import media
 
         monkeypatch.setattr(media, "_MEDIA_DIR", tmp_path / "media")
-        monkeypatch.setattr(media.shutil, "copy2", lambda s, d: None)
+        # save_media chmods the copy on POSIX, so the stand-in must create it.
+        monkeypatch.setattr(media.shutil, "copy2", lambda s, d: open(d, "wb").close())
         return media
 
     def test_media_destinations_do_not_alias(self, media_capture):
