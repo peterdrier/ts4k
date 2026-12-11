@@ -35,6 +35,7 @@ import asyncio
 import logging
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
+from email.utils import parsedate_to_datetime
 from pathlib import Path
 from typing import Any
 from urllib.parse import unquote, urlsplit
@@ -67,6 +68,40 @@ _READ_SELECT = (
     "id,subject,from,receivedDateTime,body,toRecipients,"
     "ccRecipients,conversationId,hasAttachments,internetMessageId"
 )
+
+
+# Thread operations: Graph JSON batching takes at most 20 requests per call.
+_BATCH_SIZE = 20
+_MAX_ATTEMPTS = 4
+_MAX_RETRY_WAIT = 60  # seconds; a longer Retry-After is reported, not slept
+_THROTTLED = (429, 503)
+_THREAD_STATUS = {
+    "archive": "archived", "unarchive": "unarchived", "read": "marked_read",
+    "unread": "marked_unread", "trash": "trashed", "label": "labeled",
+    "unlabel": "unlabeled",
+}
+# action -> (folder to test, destination, whether to move what is in that folder
+# or what is not).  Archiving moves only inbox mail, so sent copies stay put —
+# the equivalent of Gmail removing the INBOX label.
+_THREAD_MOVES = {
+    "archive": ("inbox", "archive", True),
+    "unarchive": ("archive", "inbox", True),
+    "trash": ("deleteditems", "deleteditems", False),
+}
+
+
+def _retry_delay(headers: Any, attempt: int) -> float:
+    """Seconds to wait from ``Retry-After`` (seconds or HTTP date), else backoff."""
+    value = next((v for k, v in headers.items() if k.lower() == "retry-after"), None)
+    if value is not None:
+        if str(value).strip().isdecimal():
+            return int(str(value).strip())
+        try:
+            when = parsedate_to_datetime(str(value))
+            return max(0.0, (when - datetime.now(timezone.utc)).total_seconds())
+        except (TypeError, ValueError):
+            pass
+    return 2 ** attempt
 
 
 # ---------------------------------------------------------------------------
@@ -701,6 +736,159 @@ class O365Adapter(BaseAdapter):
             json={"destinationId": "deleteditems"},
         )
         return {"id": f"{self._prefix}:{raw_id}", "status": "trashed"}
+
+    # -- Thread operations --------------------------------------------------
+
+    async def modify_thread(
+        self, thread_id: str, action: str, label: str | None = None
+    ) -> dict:
+        """Apply *action* to every message sharing a ``conversationId``.
+
+        Graph has no conversation-level modify, so this sends one request per
+        message, 20 to a ``$batch`` call.  Raises ``RuntimeError`` when any
+        message could not be changed.
+        """
+        self._check_modify(action)
+        if action not in _THREAD_STATUS:
+            raise ValueError(f"Action {action!r} is not supported at thread level")
+        if action in ("label", "unlabel") and not label:
+            raise ValueError(f"{action} requires a label")
+
+        raw_id = _strip_prefix(thread_id, self.source_prefix)
+        messages = await self._conversation_messages(raw_id)
+        if not messages:
+            raise ValueError(f"no messages in conversation {raw_id!r}")
+        await self._run_batches(
+            await self._thread_requests(messages, action, label), action
+        )
+
+        result = {"id": f"{self._prefix}:{raw_id}", "status": _THREAD_STATUS[action]}
+        if action in ("label", "unlabel"):
+            result["label"] = label
+        return result
+
+    async def _send_retrying(self, method: str, url: str, **kwargs: Any) -> httpx.Response:
+        """One request, waiting out throttling responses."""
+        client = self._require_client()
+        for attempt in range(_MAX_ATTEMPTS):
+            resp = await client.request(method, url, **kwargs)
+            if resp.status_code not in _THROTTLED or attempt == _MAX_ATTEMPTS - 1:
+                break
+            delay = _retry_delay(resp.headers, attempt)
+            if delay > _MAX_RETRY_WAIT:
+                break
+            await asyncio.sleep(delay)
+        return resp
+
+    async def _get_json(self, url: str, **kwargs: Any) -> dict:
+        resp = await self._send_retrying("GET", url, **kwargs)
+        resp.raise_for_status()
+        return resp.json()
+
+    async def _conversation_messages(self, conversation_id: str) -> list[dict]:
+        """Every message of a conversation, across all folders and pages."""
+        headers = {"ConsistencyLevel": "eventual"}
+        data = await self._get_json(
+            f"{self._base_url()}/messages",
+            params={
+                "$filter": f"conversationId eq '{escape_odata_string(conversation_id)}'",
+                "$select": "id,parentFolderId,categories",
+                "$top": "100",
+            },
+            headers=headers,
+        )
+        messages = list(data.get("value", []))
+        while next_link := data.get("@odata.nextLink"):
+            ensure_same_origin(next_link, _GRAPH_ORIGIN)
+            data = await self._get_json(next_link, headers=headers)
+            messages.extend(data.get("value", []))
+        return messages
+
+    async def _thread_requests(
+        self, messages: list[dict], action: str, label: str | None
+    ) -> list[dict]:
+        """The batch sub-requests *action* needs; unchanged messages are left out."""
+        def url(msg: dict) -> str:
+            return f"{self._base_url()}/messages/{quote_path_segment(msg['id'])}"
+
+        if action in ("read", "unread"):
+            body = {"isRead": action == "read"}
+            return [{"method": "PATCH", "url": url(m), "body": body} for m in messages]
+
+        if action in ("label", "unlabel"):
+            requests = []
+            for msg in messages:
+                current = list(msg.get("categories") or [])
+                wanted = [c for c in current if c != label]
+                if action == "label":
+                    wanted = current if label in current else [*current, label]
+                if wanted != current:
+                    requests.append({"method": "PATCH", "url": url(msg),
+                                     "body": {"categories": wanted}})
+            return requests
+
+        folder, destination, in_folder = _THREAD_MOVES[action]
+        folder_id = (await self._get_json(
+            f"{self._base_url()}/mailFolders/{folder}", params={"$select": "id"}
+        ))["id"]
+        return [
+            {"method": "POST", "url": f"{url(m)}/move",
+             "body": {"destinationId": destination}}
+            for m in messages
+            if (m.get("parentFolderId") == folder_id) == in_folder
+        ]
+
+    async def _run_batches(self, requests: list[dict], action: str) -> None:
+        """Send *requests* through ``$batch``, retrying only the throttled ones."""
+        failures: list[str] = []  # one reason per failed message
+        for start in range(0, len(requests), _BATCH_SIZE):
+            pending = {
+                str(i): {"id": str(i), "headers": {"Content-Type": "application/json"}, **r}
+                for i, r in enumerate(requests[start:start + _BATCH_SIZE])
+            }
+            for attempt in range(_MAX_ATTEMPTS):
+                try:
+                    resp = await self._send_retrying(
+                        "POST", "/$batch", json={"requests": list(pending.values())}
+                    )
+                    resp.raise_for_status()
+                    replies = {r["id"]: r for r in resp.json()["responses"]}
+                except httpx.HTTPStatusError as exc:
+                    failures += [f"HTTP {exc.response.status_code}"] * len(pending)
+                    break
+                except (httpx.HTTPError, ValueError, KeyError) as exc:
+                    failures += [type(exc).__name__] * len(pending)
+                    break
+
+                throttled: dict[str, dict] = {}
+                delays: list[float] = []
+                for key, request in pending.items():
+                    reply = replies.get(key)
+                    status = reply.get("status", 0) if reply else 0
+                    if 200 <= status < 300:
+                        continue
+                    if status in _THROTTLED:
+                        throttled[key] = request
+                        delays.append(_retry_delay(reply.get("headers") or {}, attempt))
+                        continue
+                    error = ((reply or {}).get("body") or {}).get("error") or {}
+                    reason = f"HTTP {status} {error.get('code', '')}" if reply else "no response"
+                    failures.append(reason.strip())
+
+                pending = throttled
+                if not pending:
+                    break
+                if attempt == _MAX_ATTEMPTS - 1 or max(delays) > _MAX_RETRY_WAIT:
+                    failures += ["HTTP 429 throttled"] * len(pending)
+                    break
+                await asyncio.sleep(max(delays))
+
+        if failures:
+            raise RuntimeError(
+                f"{action}: {len(failures)} of {len(requests)} messages failed "
+                f"({', '.join(sorted(set(failures)))}); "
+                f"{len(requests) - len(failures)} succeeded"
+            )
 
     # -- Draft methods (require level >= DRAFT) -----------------------------
 

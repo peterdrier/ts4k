@@ -468,7 +468,7 @@ def _build_parser() -> argparse.ArgumentParser:
     mg.add_argument("--label", "-l", help="Label/category name (for label/unlabel)")
     mg.add_argument("--folder", help="Folder name (for move, O365)")
     mg.add_argument("--key", "-k", help="Ref key for resolving short refs (e.g. life)")
-    mg.add_argument("--thread", action="store_true", help="Apply to every message in the thread (Gmail only)")
+    mg.add_argument("--thread", action="store_true", help="Apply to every message in the thread (Gmail, O365)")
     mg.add_argument("--dry-run", action="store_true", help="Preview actions without executing")
     mg.set_defaults(func=_cmd_manage_async)
 
