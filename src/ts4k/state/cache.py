@@ -879,6 +879,113 @@ def thread_counts(
     ]
 
 
+# -- Per-sender aggregates (attendee / contact context) ---------------------
+#
+# Senders are stored as the raw ``from`` header ("Name <addr>" or "addr").
+# Address terms match the whole field or an ``<addr>`` inside it, so
+# "bob@x.com" never matches "jimbob@x.com".  SQLite's ``lower()`` folds
+# ASCII only — terms are folded the same way so both sides agree.
+
+_ASCII_LOWER = str.maketrans("ABCDEFGHIJKLMNOPQRSTUVWXYZ", "abcdefghijklmnopqrstuvwxyz")
+
+
+def ascii_lower(text: str) -> str:
+    """Lower-case ASCII letters only (matches SQLite's built-in ``lower``)."""
+    return text.translate(_ASCII_LOWER)
+
+
+def sender_matches(sender: str, term: str) -> bool:
+    """True if *sender* is address *term* (already :func:`ascii_lower`-ed)."""
+    s = ascii_lower(sender)
+    return s == term or f"<{term}>" in s
+
+
+def matching_senders(terms: Sequence[str]) -> list[str]:
+    """Distinct cached ``sender`` values matching any address in *terms*.
+
+    Matches over the distinct senders (read from the sender index, no wide
+    rows), so the per-term string tests run once per sender rather than
+    once per message.  Stale or foreign-mailbox rows are not excluded here;
+    :func:`sender_activity` and :func:`sender_threads` filter them.
+    """
+    terms = [t for t in dict.fromkeys(terms) if t]
+    if not terms:
+        return []
+    match = " OR ".join("(s = ? OR instr(s, ?) > 0)" for _ in terms)
+    params: list[Any] = []
+    for t in terms:
+        params += [t, f"<{t}>"]
+    # OFFSET 0 keeps SQLite from flattening the subquery back into a
+    # per-message scan.
+    sql = (
+        "SELECT sender FROM (SELECT sender, lower(sender) AS s FROM "
+        f"(SELECT DISTINCT sender FROM messages LIMIT -1 OFFSET 0)) WHERE {match}"
+    )
+    with _connect() as conn:
+        return [r[0] for r in conn.execute(sql, params).fetchall()]
+
+
+def _in_list(values: Sequence[str]) -> str:
+    return ", ".join("?" for _ in values)
+
+
+def sender_activity(
+    senders: Sequence[str], *, mailboxes: dict[str, str] | None = None
+) -> list[dict[str, Any]]:
+    """Aggregate cached messages per ``(sender, source)`` for exact *senders*.
+
+    Each row: ``sender``, ``source``, ``count``, ``unread`` (as last cached),
+    ``last`` (UTC ISO or ``None``), and ``subject``/``thread_id`` of that
+    newest message.
+    """
+    if not senders:
+        return []
+    clause, mparams = _mailbox_clause(mailboxes)
+    # Bare columns next to a single MAX() come from the row holding the max.
+    sql = (
+        "SELECT m.sender, m.source, COUNT(*), "
+        "SUM(coalesce(json_extract(m.header, '$.unread'), 0) = 1), "
+        "MAX(NULLIF(m.date_utc, '')), m.subject, m.thread_id "
+        f"FROM messages m WHERE m.sender IN ({_in_list(senders)}) "
+        f"AND m.schema_version >= ?{clause} GROUP BY m.sender, m.source"
+    )
+    with _connect() as conn:
+        rows = conn.execute(
+            sql, [*senders, SCHEMA_VERSION, *mparams]
+        ).fetchall()
+    return [
+        {"sender": r[0], "source": r[1], "count": r[2], "unread": r[3] or 0,
+         "last": r[4], "subject": r[5] if r[4] else "", "thread_id": r[6] if r[4] else None}
+        for r in rows
+    ]
+
+
+def sender_threads(
+    senders: Sequence[str], *, mailboxes: dict[str, str] | None = None
+) -> list[dict[str, Any]]:
+    """Threads containing messages from *senders*, newest first.
+
+    Each row: ``source``, ``thread_id``, ``last`` (UTC ISO), ``subject`` of
+    that newest message, ``count`` of messages from *senders* in it.
+    """
+    if not senders:
+        return []
+    clause, mparams = _mailbox_clause(mailboxes)
+    sql = (
+        "SELECT m.source, m.thread_id, MAX(NULLIF(m.date_utc, '')), m.subject, "
+        f"COUNT(*) FROM messages m WHERE m.sender IN ({_in_list(senders)}) "
+        f"AND m.schema_version >= ? AND m.thread_id IS NOT NULL "
+        f"AND m.thread_id != ''{clause} "
+        "GROUP BY m.source, m.thread_id ORDER BY 3 DESC"
+    )
+    with _connect() as conn:
+        rows = conn.execute(sql, [*senders, SCHEMA_VERSION, *mparams]).fetchall()
+    return [
+        {"source": r[0], "thread_id": r[1], "last": r[2], "subject": r[3], "count": r[4]}
+        for r in rows
+    ]
+
+
 def _db_bytes() -> int:
     total = 0
     for suffix in ("", "-wal"):

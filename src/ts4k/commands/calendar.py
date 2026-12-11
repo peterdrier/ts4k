@@ -42,8 +42,13 @@ async def _cal_fetch_events(
     time_max: str,
     count: int = 250,
     tz: "tzinfo | None" = None,
+    attendees: dict[str, list[str]] | None = None,
 ) -> list[dict]:
-    """Fetch events from all calendar sources (or a specific one), merge by start time."""
+    """Fetch events from all calendar sources (or a specific one), merge by start time.
+
+    Adapters' private ``_attendees`` address lists are always removed from
+    the events; pass an *attendees* dict to collect them by event id.
+    """
     from ts4k.state import sources as src_mod
 
     all_sources = src_mod.list_all()
@@ -103,7 +108,37 @@ async def _cal_fetch_events(
     # a 00:30+01:00 event (stored as the previous UTC day) ahead of the
     # all-day entry it should follow.
     all_events.sort(key=lambda e: _cal_sort_key(e, zone))
+    for event in all_events:
+        addrs = event.pop("_attendees", None) or []
+        if attendees is not None:
+            attendees[event.get("id", "")] = addrs
     return all_events[:count]
+
+
+def _safe_context(compute: Any) -> Any:
+    """Run a cache-only enrichment; a broken cache never fails the calendar view."""
+    from ts4k import enrich
+
+    try:
+        return compute(enrich)
+    except Exception as exc:
+        logger.warning("attendee context unavailable: %s", exc)
+        return None
+
+
+def _cal_listing(
+    events: list[dict], attendees: dict[str, list[str]] | None, fmt: str,
+    ref_table: RefTable | None, tz: "tzinfo",
+) -> CommandResult:
+    """Format a day/week listing, with attendee context when collected."""
+    ctx = None
+    if attendees is not None:
+        ctx = _safe_context(lambda enrich: enrich.events_context(events, attendees))
+    output = format_events(
+        events, fmt=fmt, ref_table=ref_table, collapse_recurring=False, tz=tz,
+        context=ctx,
+    )
+    return CommandResult(output=output, messages_processed=len(events))
 
 
 # Adapters enforce `count` themselves, but _cal_trim_all_day can drop a
@@ -189,33 +224,39 @@ def _cal_time_bounds(
     )
 
 
-async def cal_today(source: str | None, fmt: str, ref_table: RefTable | None = None) -> CommandResult:
+async def cal_today(
+    source: str | None, fmt: str, ref_table: RefTable | None = None, context: bool = False,
+) -> CommandResult:
     """Today's calendar events."""
     tz = display_tzinfo()
     time_min, time_max = _cal_time_bounds(day_offset=0, days=1, tz=tz)
-    events = await _cal_fetch_events(source, time_min, time_max, tz=tz)
-    output = format_events(events, fmt=fmt, ref_table=ref_table, collapse_recurring=False, tz=tz)
-    return CommandResult(output=output, messages_processed=len(events))
+    attendees: dict[str, list[str]] | None = {} if context else None
+    events = await _cal_fetch_events(source, time_min, time_max, tz=tz, attendees=attendees)
+    return _cal_listing(events, attendees, fmt, ref_table, tz)
 
 
-async def cal_tomorrow(source: str | None, fmt: str, ref_table: RefTable | None = None) -> CommandResult:
+async def cal_tomorrow(
+    source: str | None, fmt: str, ref_table: RefTable | None = None, context: bool = False,
+) -> CommandResult:
     """Tomorrow's calendar events."""
     tz = display_tzinfo()
     time_min, time_max = _cal_time_bounds(day_offset=1, days=1, tz=tz)
-    events = await _cal_fetch_events(source, time_min, time_max, tz=tz)
-    output = format_events(events, fmt=fmt, ref_table=ref_table, collapse_recurring=False, tz=tz)
-    return CommandResult(output=output, messages_processed=len(events))
+    attendees: dict[str, list[str]] | None = {} if context else None
+    events = await _cal_fetch_events(source, time_min, time_max, tz=tz, attendees=attendees)
+    return _cal_listing(events, attendees, fmt, ref_table, tz)
 
 
-async def cal_week(source: str | None, fmt: str, ref_table: RefTable | None = None) -> CommandResult:
+async def cal_week(
+    source: str | None, fmt: str, ref_table: RefTable | None = None, context: bool = False,
+) -> CommandResult:
     """This week's calendar events (Mon-Sun)."""
     tz = display_tzinfo()
     # Compute actual Monday-Sunday range for current week
     now = datetime.now(tz)
     time_min, time_max = _cal_time_bounds(day_offset=-now.weekday(), days=7, tz=tz)
-    events = await _cal_fetch_events(source, time_min, time_max, tz=tz)
-    output = format_events(events, fmt=fmt, ref_table=ref_table, collapse_recurring=False, tz=tz)
-    return CommandResult(output=output, messages_processed=len(events))
+    attendees: dict[str, list[str]] | None = {} if context else None
+    events = await _cal_fetch_events(source, time_min, time_max, tz=tz, attendees=attendees)
+    return _cal_listing(events, attendees, fmt, ref_table, tz)
 
 
 async def cal_next(source: str | None, count: int, fmt: str, ref_table: RefTable | None = None) -> CommandResult:
@@ -252,9 +293,13 @@ async def cal_range(
 
 async def cal_event(
     ref_or_id: str, source: str | None, fmt: str,
-    ref_table: RefTable | None = None,
+    ref_table: RefTable | None = None, context: bool = True,
 ) -> str:
-    """Full detail for a single event."""
+    """Full detail for a single event.
+
+    Enriched by default with per-attendee context from the local cache and
+    contact map — no API call beyond reading the event itself.
+    """
     from ts4k.state import sources as src_mod
 
     # Resolve ref to event ID
@@ -278,8 +323,14 @@ async def cal_event(
     async with adapter:
         event = await adapter.read_event(event_id)
 
+    ctx = None
+    if context:
+        ctx = _safe_context(
+            lambda enrich: enrich.attendee_context(enrich.event_addresses(event))
+        )
+    event.pop("_attendees", None)
     ref_num = int(ref_or_id) if ref_or_id.isdigit() else 0
-    return format_event_detail(event, ref=ref_num, fmt=fmt, tz=display_tzinfo())
+    return format_event_detail(event, ref=ref_num, fmt=fmt, tz=display_tzinfo(), context=ctx)
 
 
 async def cal_list_calendars(email: str, config_dir: Path | None = None) -> list[dict]:

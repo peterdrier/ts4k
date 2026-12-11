@@ -59,6 +59,7 @@ from ts4k.cli.docs import (
 )
 from ts4k.cli.manage import (
     _cmd_contacts,
+    _cmd_contacts_context,
     _cmd_contacts_sync,
     _cmd_cache,
     _cmd_manage_async,

@@ -259,6 +259,7 @@ def format_events(
     ref_table: "RefTable | None" = None,
     collapse_recurring: bool = False,
     tz: "str | tzinfo | None" = None,
+    context: "dict[str, list[dict]] | None" = None,
 ) -> str:
     """Format calendar events as pipe-delimited listing.
 
@@ -271,8 +272,12 @@ def format_events(
         tz: Display timezone.  Defaults to the resolved global one — every
             row in a listing is rendered in the same zone, whatever mix of
             sources it was merged from.
+        context: Optional attendee-context rows per event id (see
+            ``ts4k.enrich``); appended as one CONTEXT line per person.
     """
     if fmt == "json":
+        if context is not None:
+            events = [{**e, "context": context.get(e.get("id", ""), [])} for e in events]
         return json.dumps(events, indent=2)
 
     if not events:
@@ -311,21 +316,38 @@ def format_events(
 
         lines.append(f"{ref_num}|{evt.get('source', '')}|{time_str}|{dur_str}|{title}|{location}|{attendees}")
 
+    if context:
+        people: dict[str, tuple[dict, list[str]]] = {}
+        for evt in display_events:
+            ref_num = ref_map.get(evt.get("id", ""), 0) if ref_map else 0
+            for row in context.get(evt.get("id", ""), []):
+                people.setdefault(row["who"], (row, []))[1].append(str(ref_num))
+        if people:
+            lines.append("")
+            lines.append(f"CONTEXT REFS|{_CONTEXT_HEADER}")
+            for row, refs in people.values():
+                lines.append(f"{','.join(dict.fromkeys(refs))}|{_context_line(row, zone)}")
+
     return "\n".join(lines)
 
 
 def format_event_detail(
     event: dict, ref: int = 0, fmt: str = "pipe",
     tz: "str | tzinfo | None" = None,
+    context: "list[dict] | None" = None,
 ) -> str:
     """Format a single event's full detail as mini-XML.
 
     *tz* is the display timezone; it defaults to the resolved global one.
+    *context* is optional per-attendee context (see ``ts4k.enrich``).
     """
     if fmt == "json":
+        if context is not None:
+            event = {**event, "context": context}
         return json.dumps(event, indent=2)
 
-    when = _format_when_detail(event, tzinfo_for(tz) if tz else display_tzinfo())
+    zone = tzinfo_for(tz) if tz else display_tzinfo()
+    when = _format_when_detail(event, zone)
     parts = [f'<ev ref="{ref}" id="{event.get("id", "")}">']
     parts.append(f'<title>{event.get("title", "")}</title>')
     parts.append(f"<when>{when}</when>")
@@ -347,6 +369,11 @@ def format_event_detail(
         parts.append("<attendees>")
         parts.extend(att_lines)
         parts.append("</attendees>")
+    if context:
+        parts.append("<context>")
+        parts.append(_CONTEXT_HEADER)
+        parts.extend(_context_line(row, zone) for row in context)
+        parts.append("</context>")
 
     if event.get("meeting_link"):
         parts.append(f'<link>{event["meeting_link"]}</link>')
@@ -357,6 +384,62 @@ def format_event_detail(
 
     parts.append("</ev>")
     return "\n".join(parts)
+
+
+# -- Contact context (zero-API enrichment) ------------------------------------
+
+_CONTEXT_HEADER = "WHO|UNREAD|LAST|LAST_SUBJECT"
+_CONTEXT_SUBJECT_MAX = 60
+
+
+def _local_date(iso: str | None, zone: "tzinfo") -> str:
+    """A stored UTC instant as the reader's local date (``""`` if absent)."""
+    dt = parse_utc(iso) if iso else None
+    return dt.astimezone(zone).date().isoformat() if dt else ""
+
+
+def _one_line(text: str, limit: int = _CONTEXT_SUBJECT_MAX) -> str:
+    text = " ".join(str(text or "").split())
+    return text if len(text) <= limit else text[: limit - 1] + "\u2026"
+
+
+def _context_line(row: dict, zone: "tzinfo") -> str:
+    """``who|unread|last_date|last_subject (source)`` for one person."""
+    last = _local_date(row.get("last"), zone)
+    subject = f"{_one_line(row.get('subject', ''))} ({row.get('source', '')})" if last else ""
+    return f"{row.get('who', '')}|{row.get('unread', 0)}|{last}|{subject}"
+
+
+def format_contact_context(
+    dossier: dict, fmt: str = "pipe", tz: "str | tzinfo | None" = None,
+) -> str:
+    """Format a ``ts4k.enrich.contact_dossier`` result (pipe, or json)."""
+    if dossier.get("error"):
+        return f"Error: {dossier['error']}"
+    if _resolve_fmt(fmt) == "json":
+        return json.dumps(dossier, separators=(",", ":"))
+    zone = tzinfo_for(tz) if tz else display_tzinfo()
+    d = dossier
+    if d.get("count"):
+        head = (f"{d['who']}|{d['count']} msgs|{d['unread']} unread"
+                f"|last {_local_date(d.get('last'), zone)}")
+    else:
+        head = f"{d['who']}|no cached messages"
+    lines = [head, "ids: " + "|".join(d.get("idents") or [])]
+    if d.get("by_source"):
+        lines.append("SOURCE|MSGS|UNREAD|LAST")
+        lines.extend(
+            f"{s['source']}|{s['count']}|{s['unread']}|{_local_date(s.get('last'), zone)}"
+            for s in d["by_source"]
+        )
+    if d.get("threads"):
+        lines.append("THREADS SOURCE|LAST|MSGS|SUBJECT|ID")
+        lines.extend(
+            f"{t['source']}|{_local_date(t.get('last'), zone)}|{t['count']}"
+            f"|{_one_line(t.get('subject', ''))}|{t['thread_id']}"
+            for t in d["threads"]
+        )
+    return "\n".join(lines)
 
 
 # -- Calendar format helpers --------------------------------------------------

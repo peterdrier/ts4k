@@ -14,6 +14,7 @@ from ts4k.commands.registry import (
 )
 from ts4k.core.format import (
     estimate_size,
+    format_contact_context,
 )
 from ts4k.state import cache, contacts, filters, sources
 from ts4k.state.refs import RefTable
@@ -239,6 +240,13 @@ async def sync_contacts(source: str | None = None, apply: bool = False) -> str:
             contacts.link(alias, *idents)
 
     return _format_contact_plan(prefix, email, records, plan, applied=apply)
+
+
+def contact_context(who: str, fmt: str = "pipe") -> str:
+    """Cross-platform dossier for one person — cache + contact map only."""
+    from ts4k import enrich
+
+    return format_contact_context(enrich.contact_dossier(who), fmt=fmt)
 
 
 def manage_filters(action: str | None = None, value: str | None = None) -> str:

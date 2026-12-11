@@ -238,6 +238,11 @@ class CaldavAdapter(BaseAdapter):
             "location": str(location_prop) if location_prop else "",
             "organizer": organizer,
             "attendees_summary": f"{len(attendees)} people" if attendees else "",
+            # Addresses for zero-API context; stripped before any output.
+            "_attendees": [
+                _strip_mailto(a) for a in attendees
+                if str(a.params.get("CUTYPE", "")).upper() not in ("ROOM", "RESOURCE")
+            ],
             "status": str(status_prop).lower() if status_prop else "confirmed",
             "your_status": your_status,
             "recurring_event_id": recurring_event_id,
