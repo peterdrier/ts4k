@@ -25,6 +25,7 @@ import asyncio
 import contextlib
 import hashlib
 import hmac
+import inspect
 import io
 import ipaddress
 import os
@@ -502,7 +503,7 @@ async def _run_cli_command(cmd: str) -> str:
                 if not hasattr(args, "func") or args.func is None:
                     return f"Error: incomplete command. Try: {argv[0]} --help"
 
-                if asyncio.iscoroutinefunction(args.func):
+                if inspect.iscoroutinefunction(args.func):
                     await args.func(args)
                 else:
                     args.func(args)

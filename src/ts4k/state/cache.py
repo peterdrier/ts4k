@@ -64,7 +64,11 @@ DB_NAME = "cache.db"
 # source prefix repointed at a different account can't surface the old
 # account's cached messages (ts4k#87). Entries cached under v2 carry no
 # mailbox identity to validate against, so they are discarded as stale.
-SCHEMA_VERSION = 3
+# 4: the normalization-corpus fixes changed compact output again (sign-off,
+# unsubscribe and security-alert stripping no longer swallow content; tables,
+# forwards and inline replies survive). Bodies cached under v3 may hold the
+# truncated text.
+SCHEMA_VERSION = 4
 
 # Providers that participate in caching (network-heavy adapters only).
 # Prefixes are user-chosen (e.g. "oy", "gw"), so gating on the provider —

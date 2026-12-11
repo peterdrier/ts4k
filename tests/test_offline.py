@@ -157,6 +157,27 @@ class TestPrune:
         cli.main(["cache", "prune", "--max-age-days", "30"])
         assert "Pruned 1 cached messages" in capsys.readouterr().out
 
+    def test_negative_bounds_are_refused(self, cfg):
+        _store("g:1", date=datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"))
+        assert offline.cache_prune(max_age_days=-5).startswith("Error")
+        assert offline.cache_prune(max_bytes=-1).startswith("Error")
+        assert cache.has("g:1")
+
+
+def test_contacts_context_cli_exits_cleanly(cfg, capsys):
+    """A sync handler must not be handed to asyncio.run (exit 1 after output)."""
+    cli.main(["contacts", "context", "nobody"])
+    assert capsys.readouterr().out.strip()
+
+
+def test_media_path_fits_one_component_for_long_graph_ids(tmp_path, monkeypatch):
+    from ts4k.state import media
+
+    monkeypatch.setattr(media, "_MEDIA_DIR", tmp_path / "media")
+    with media.MediaWriter("o:" + "A" * 152, "n" * 100 + ".pdf") as out:
+        out.write(b"x")
+    assert out.path.is_file() and len(out.path.name) < 200
+
 
 class TestSenderResolverParity:
     def test_matches_commands_resolve_sender(self, cfg):

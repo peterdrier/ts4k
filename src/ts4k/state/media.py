@@ -63,7 +63,9 @@ def save_media(src_path: str, msg_id: str) -> Path:
 
 def _dest_path(msg_id: str, filename: str) -> Path:
     """The media-store path for *filename* from message *msg_id*."""
-    safe_id = _UNSAFE_ID_CHARS.sub("_", msg_id)
+    # Graph IDs run to ~150 chars; the hash below is what keeps names unique,
+    # so a prefix is enough to stay under the 255-char component limit.
+    safe_id = _UNSAFE_ID_CHARS.sub("_", msg_id)[:40]
     id_hash = hashlib.sha256(msg_id.encode("utf-8")).hexdigest()[:8]
     # The filename comes from the sender: ":" would open an NTFS alternate
     # data stream, bidi overrides disguise the extension.

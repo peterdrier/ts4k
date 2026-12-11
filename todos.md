@@ -78,6 +78,13 @@ Last synced: 2026-12-11 (v0.2.2)
 - [ ] **Forward under a short note is stripped** — agent sees only the note. Pinned by an existing test; xfail in the normalization corpus. Decide: keep the forwarded block?
 - [ ] **`get --extract` text skips signature/reply/unsubscribe stripping** (would delete document content, e.g. a markdown `---`). `--extract -f json` prints the file path first, so output isn't pure JSON.
 - [ ] **Attendee context counts** cover cached Gmail/O365 mail *from* a person only; WhatsApp is never cached; `unread` is as of caching time.
+- [ ] **Upgrade note**: cache `SCHEMA_VERSION` is 4 (normalizer output changed), so cached rows go stale until re-fetched; `ts4k-mcp --context X` now keeps its own keyed watermarks (seeded once from the global ones), so MCP and CLI positions diverge for the same key.
+- [ ] **`get --media ID`** (flag before the ID) is a parse error now that `--media` takes an optional index; `get ID --media` works.
+- [ ] **Multi-word `--from`** returns "No messages found" with the reason only in a warning (`search_term` rejects whitespace/quotes); surface it as the command error.
+- [ ] **Legacy cache import holds the 10 s file lock**; a second process can time out once during a long one-time import.
+- [ ] **Leftovers**: `_io.safe_write_text` has no callers; `_io._replace` and `_replace_with_retry` duplicate the Windows retry; `cache.CACHEABLE_PROVIDERS` duplicates the registry `cacheable` flag; registry flags `manage/draft/media/thread_ops` are read only by tests.
+- [ ] **`.docx` DTD check** only sees ASCII-compatible encodings (UTF-16 relies on expat >= 2.4 amplification limit).
+- [ ] **Unverified**: SQLite WAL on a Docker Desktop bind mount.
 - [ ] **Live verification pending**: O365 `manage --thread` (`$batch`) and the WhatsApp 1-on-1 / group-notice mapping are mock-tested only.
 
 ### mcp 2.x upgrade — blocked (tried 2.3.0)

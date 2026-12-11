@@ -797,6 +797,7 @@ async def list_messages(
             async with adapter:
                 listing = await adapter.list_messages(query=query, count=count, sender=sender, domain=domain)
                 for entry in listing or []:
+                    raw_from = str(entry.get("from") or "").lower()
                     msg = _normalize_message(entry)
                     msg.setdefault("source", prefix)
                     msg.setdefault("snippet", msg.get("body", ""))
@@ -805,8 +806,13 @@ async def list_messages(
                         mailbox=_mailbox_identity(cfg),
                     )
                     # Backstop: not every adapter applies sender/domain
-                    # (query keeps the adapter's own semantics).
-                    if _matches_post_filters(msg, sender=sender, domain=domain):
+                    # (query keeps the adapter's own semantics).  A display
+                    # name counts as a sender match, as it does server-side;
+                    # normalize has reduced ``from`` to the bare address.
+                    by_name = bool(sender) and sender.lower() in raw_from
+                    if _matches_post_filters(
+                        msg, sender=None if by_name else sender, domain=domain,
+                    ):
                         all_messages.append(msg)
         except Exception as exc:
             logger.warning("[%s] adapter failed: %s", prefix, exc)

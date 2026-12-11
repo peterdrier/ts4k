@@ -1213,6 +1213,15 @@ async def test_filters_stack(spec, since, env):
     assert "bob@other.com" not in result.output
 
 
+async def test_listing_sender_matches_display_name(env):
+    """Gmail matches a sender by display name server-side; the client-side
+    backstop must not then drop the row for not matching the bare address."""
+    spec = commands.get_spec("gmail")
+    env(spec, _harness(spec))  # every From is "X <address>"
+    result = await commands.list_messages(source=PREFIX, sender="x")
+    assert "alice@acme.com" in result.output, result.error
+
+
 @pytest.mark.parametrize("spec", MESSAGING)
 async def test_query_and_sender_both_reach_upstream_or_are_applied(spec, env):
     harness = env(spec, _harness(spec))

@@ -290,6 +290,8 @@ def cache_prune(max_age_days: int | None = None, max_bytes: int | None = None) -
     """``ts4k cache prune``: drop old messages and/or cap cache size."""
     if max_age_days is None and max_bytes is None:
         return "Nothing to prune: pass --max-age-days N and/or --max-bytes N."
+    if (max_age_days is not None and max_age_days < 0) or (max_bytes is not None and max_bytes < 0):
+        return "Error: --max-age-days and --max-bytes must be 0 or more."
     r = cache.prune(max_age_days=max_age_days, max_bytes=max_bytes)
     return (
         f"Pruned {r['removed']} cached messages "

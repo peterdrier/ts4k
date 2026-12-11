@@ -293,13 +293,14 @@ def parse_message_context_response(text: str, prefix: str) -> dict:
     after = data.get("after", [])
 
     messages = [_wa_msg_to_dict(m, prefix) for m in reversed(before)]
-    messages.append(_wa_msg_to_dict(target, prefix))
+    target_msg = _wa_msg_to_dict(target, prefix)
+    messages.append(target_msg)
     messages.extend(_wa_msg_to_dict(m, prefix) for m in after)
     messages = [m for m in messages if m["id"] != f"{prefix}:"]
 
     return {
         "thread_id": f"{prefix}:{target.get('chat_jid', '')}",
-        "subject": messages[len(before)]["subject"],
+        "subject": target_msg["subject"],
         "message_count": len(messages),
         "messages": messages,
     }
