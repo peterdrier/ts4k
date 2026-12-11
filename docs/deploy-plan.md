@@ -1,8 +1,41 @@
 # ts4k Deployment Plan: Bundled Connector Packaging
 
-**Status:** Planning (pre-Phase 5)
+**Status:** Stage 1 built (ts4k-only container); bundled-connector stages still planned
 **Date:** 2026-02-24
 **Updated:** 2026-03-05 -- Connector table updated to reflect direct API adapters for Gmail/O365. Submodule and s6 scope revised.
+**Updated:** 2026-12-11 -- Hardened ts4k-only `Dockerfile` + `docker-compose.yml` shipped; see "What Is Built" below. The rest of this document is the longer-term plan.
+
+---
+
+## What Is Built (Stage 1)
+
+`Dockerfile`, `docker-compose.yml` and `.dockerignore` at the repo root run **ts4k alone** as an MCP server over streamable HTTP. The WhatsApp bridge stays its own service, reached over its HTTP transport with a token file — no s6-overlay, no submodules yet.
+
+| Concern | What the files do |
+|---------|-------------------|
+| User | Non-root `ts4k` (uid/gid 10001); `cap_drop: [ALL]`, `no-new-privileges` |
+| Filesystem | `read_only: true` root; writable only `/config` (volume, 0700) and a 64 MB `/tmp` tmpfs; `PYTHONDONTWRITEBYTECODE=1` |
+| Secrets | None in the image, none as env values. Docker secrets mounted under `/run/secrets/`, referenced by path: `TS4K_MCP_TOKEN_FILE` (required), `GITHUB_TOKEN_FILE`, `WHATSAPP_API_TOKEN_FILE` (optional). OAuth tokens live in `/config` and are written 0600 atomically. |
+| Network | Container binds `0.0.0.0:8000` (required for port publishing); compose publishes on **host loopback only** (`127.0.0.1:8000`). Put a TLS reverse proxy in front to expose it further. |
+| Auth | `ts4k-mcp` enforces `Authorization: Bearer <token>` (constant-time compare, never logged) and **refuses to start** on a non-loopback bind without a token — so the container fails closed if the secret is missing or shorter than 16 chars. |
+| Health | `HEALTHCHECK` hits unauthenticated `GET /healthz` (returns `ok`, nothing else). |
+| Build | Multi-stage: wheels built in a throwaway stage and bind-mounted into the install step, so no build tooling or wheel files remain in the final image. |
+
+Server flags (outside Docker too): `ts4k-mcp --transport http` defaults to `127.0.0.1`; `--host` is the only way to bind elsewhere; `--token-file` / `TS4K_MCP_TOKEN` / `TS4K_MCP_TOKEN_FILE` set the token. Each MCP session gets its own short-ref table, so concurrent HTTP clients never resolve each other's refs. `send` is not exposed over MCP at all.
+
+First run:
+
+```bash
+mkdir -p config secrets
+python -c "import secrets; print(secrets.token_urlsafe(32))" > secrets/ts4k_mcp_token
+sudo chown -R 10001:10001 config secrets && chmod 0700 config && chmod 0400 secrets/*
+# Interactive OAuth needs a browser: run `ts4k auth ...` on a desktop, then copy
+# the resulting files (google/, o365/, caldav/, sources.json, ...) into ./config
+docker compose up -d --build
+docker compose ps   # wait for "healthy"
+```
+
+MCP clients connect to `http://127.0.0.1:8000/mcp` with the Bearer header.
 
 ---
 
@@ -112,21 +145,7 @@ ENTRYPOINT ["/init"]  # s6-overlay entrypoint
 
 ### docker-compose.yml
 
-```yaml
-services:
-  ts4k:
-    build: .
-    volumes:
-      - ./config:/config          # Credentials, watermarks, state
-      - ts4k-cache:/cache         # Preload cache (optional)
-    ports:
-      - "8400:8400"               # MCP server port (if exposed)
-    env_file: .env
-    restart: unless-stopped
-
-volumes:
-  ts4k-cache:
-```
+Superseded by the shipped `docker-compose.yml` (see "What Is Built"): no `.env` secrets, file secrets via `*_FILE`, loopback-published port 8000, read-only root, non-root user.
 
 ---
 
@@ -158,16 +177,16 @@ This ensures:
 git clone --recurse-submodules https://github.com/peterdrier/ts4k
 cd ts4k
 
-# 2. Configure credentials
-cp .env.example .env
-# Edit .env: Gmail OAuth tokens, WhatsApp session config, etc.
+# 2. Configure credentials (files, never .env values — see "What Is Built")
+mkdir -p config secrets
+python -c "import secrets; print(secrets.token_urlsafe(32))" > secrets/ts4k_mcp_token
 
 # 3. Build and run
 docker compose up -d
 
 # 4. Use
 docker exec ts4k ts4k whatsnew
-# Or connect MCP client to localhost:8400
+# Or connect an MCP client to http://127.0.0.1:8000/mcp (Bearer token)
 ```
 
 ### Ongoing Use
@@ -199,7 +218,7 @@ Each connector in its own container. Rejected because:
 ## Open Questions
 
 1. **WhatsApp headless auth in Docker** — WhatsApp typically needs QR code scan on first run. Need to research headless/persistent session options inside a container.
-2. **Credential management** — .env file vs mounted secrets vs interactive setup wizard on first run. Still unresolved.
+2. **Credential management** — Resolved for Stage 1: mounted secret files (`*_FILE`), never env values or `.env`; OAuth tokens created interactively outside the container and copied into `/config`. An in-container setup wizard is still open.
 3. **Image size budget** — Much improved. With direct APIs for Gmail/O365, the image no longer needs Node.js. Just Python + Go binary (WhatsApp) + s6. Multi-stage build should yield a reasonable image.
 4. **Pre-built image vs build-from-source** — Decision 29 in the RIP says "no pre-built image" (credentials baked in risk). Revisit: credentials can be volume-mounted, so a pre-built image on Docker Hub/GHCR may be viable.
 5. **Connector enable/disable** — Should users be able to skip connectors they don't need? (e.g., no WhatsApp). Environment variable flags or a config file.

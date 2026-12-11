@@ -10,6 +10,9 @@ File format::
         "g": "2026-03-08T12:00:14Z",
         "o": "2026-03-08T01:19:33Z"
     }
+
+An MCP ``--context`` points ``_SEED_DIR`` at the global config dir: a key the
+context hasn't used yet starts from the global positions.
 """
 
 from __future__ import annotations
@@ -19,6 +22,7 @@ import os
 from pathlib import Path
 
 _CONFIG_DIR = Path(os.environ.get("TS4K_CONFIG_DIR", "~/.config/ts4k")).expanduser()
+_SEED_DIR = _CONFIG_DIR  # same as _CONFIG_DIR: nothing to seed from
 
 
 def _wm_dir() -> Path:
@@ -26,11 +30,17 @@ def _wm_dir() -> Path:
 
 
 def _key_file(key: str) -> Path:
-    return _wm_dir() / f"{key}.json"
+    # *key* comes from the agent (MCP ``whatsnew``): "../sources" must not
+    # reach sources.json.
+    from ts4k.core.safe import safe_child_path
+    return safe_child_path(_wm_dir(), f"{key}.json")
 
 
 def _load(key: str) -> dict[str, str]:
-    f = _key_file(key)
+    return _read(_key_file(key))
+
+
+def _read(f: Path) -> dict[str, str]:
     if not f.is_file():
         return {}
     try:
@@ -40,25 +50,45 @@ def _load(key: str) -> dict[str, str]:
         return {}
 
 
+def _seed(key: str) -> None:
+    """Create a context's file for *key* from the global one, exactly once."""
+    from ts4k.core.safe import safe_child_path
+    from ts4k.state._io import safe_write_json
+    from ts4k.state._lock import file_lock
+
+    target = _key_file(key)
+    if _SEED_DIR == _CONFIG_DIR or target.is_file():
+        return
+    with file_lock(target):
+        if target.is_file():
+            return
+        seed = safe_child_path(_SEED_DIR / "watermarks", f"{key}.json")
+        # Written even when empty, so a global file that appears later can't
+        # jump this context past messages it never saw.
+        safe_write_json(target, _read(seed))
+
+
 def get_all(key: str) -> dict[str, str]:
     """Return all per-source timestamps for *key*."""
+    _seed(key)
     return _load(key)
 
 
 def get(key: str, source: str) -> str | None:
     """Return the timestamp for *source* within *key*, or None."""
-    return _load(key).get(source)
+    return get_all(key).get(source)
 
 
 def update(key: str, timestamps: dict[str, str]) -> None:
     """Merge *timestamps* into *key*'s watermark file."""
     from ts4k.state._io import safe_write_json
+    from ts4k.state._lock import file_lock
 
-    data = _load(key)
-    data.update(timestamps)
-    d = _wm_dir()
-    d.mkdir(parents=True, exist_ok=True)
-    safe_write_json(_key_file(key), data)
+    _seed(key)
+    with file_lock(_key_file(key)):
+        data = _load(key)
+        data.update(timestamps)
+        safe_write_json(_key_file(key), data)
 
 
 def list_keys() -> list[str]:

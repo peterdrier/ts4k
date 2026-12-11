@@ -40,6 +40,8 @@ from mcp.client.streamable_http import streamablehttp_client
 
 from ts4k.adapters import wa_bridge_auth
 from ts4k.adapters.base import BaseAdapter
+from ts4k.core.normalize import utc_date
+from ts4k.core.safe import conform
 
 logger = logging.getLogger(__name__)
 
@@ -128,6 +130,32 @@ def with_bot_prefix(text: str) -> str:
 # Response parsers
 # ---------------------------------------------------------------------------
 
+def _chat_label(chat_jid: str, chat_name: str | None) -> str:
+    """The chat's name; broadcast pseudo-chats are never named after a poster."""
+    if chat_jid.endswith("@broadcast"):
+        return "Status Updates" if chat_jid == "status@broadcast" else "Broadcast List"
+    return chat_name or ""
+
+
+def _is_name(value: str | None) -> bool:
+    """False for empty values, bridge placeholders, phone numbers and JIDs."""
+    return bool(value) and value not in ("Me", "System") and not re.fullmatch(
+        r"[0-9\s+\-().]*|.*@.*", value
+    )
+
+
+# Expected shape of bridge payloads (see ``core.safe.conform``).
+_PAYLOAD: dict = {
+    "id": str, "jid": str, "name": str, "content": str, "last_message": str,
+    "sender_jid": str, "sender_name": str, "chat_name": str, "chat_jid": str,
+    "media_type": str, "file_path": str,
+    "timestamp": utc_date, "last_message_time": utc_date,
+}
+_PAYLOAD["before"] = _PAYLOAD["after"] = [_PAYLOAD]
+# "message" is a message in a context reply, plain text in a status reply.
+_PAYLOAD["message"] = lambda v: v if isinstance(v, str) else conform(v, _PAYLOAD)
+
+
 def _wa_msg_to_dict(msg: dict, prefix: str) -> dict:
     """Convert a structured message dict from upstream to ts4k format."""
     ts_raw = msg.get("timestamp", "")
@@ -137,6 +165,9 @@ def _wa_msg_to_dict(msg: dict, prefix: str) -> dict:
     sender_jid = msg.get("sender_jid") or ""
     sender_name = msg.get("sender_name") or ""
     is_from_me = msg.get("is_from_me", False)
+    chat_jid = msg.get("chat_jid") or ""
+    chat_name = _chat_label(chat_jid, msg.get("chat_name"))
+    alias = None
 
     # Upstream MCP resolves most names via its SQLite DB.
     # Fallback: ts4k contacts map, then chat_name for 1:1 chats, then raw JID.
@@ -150,11 +181,28 @@ def _wa_msg_to_dict(msg: dict, prefix: str) -> dict:
         else:
             sender_name = sender_jid
 
+    if is_from_me:
+        sender_name = "Me"
+    elif chat_jid.endswith("@g.us") and sender_jid.split("@")[0] == chat_jid.split("@")[0]:
+        # A system notice authored by the group itself, so a name on the
+        # sender is the group's.  If the chat is called something else, the
+        # two arrived swapped: that "chat name" is the member.
+        group = msg.get("sender_name")
+        if _is_name(group) and _is_name(chat_name) and group != chat_name:
+            sender_name, chat_name = chat_name, group
+        else:
+            sender_name = "System"
+    elif (chat_jid.endswith(("@s.whatsapp.net", "@lid"))
+          and not alias and _is_name(chat_name)):
+        # In a 1-1 chat the other party is the chat.  The bridge's sender
+        # lookup can return an unrelated label.
+        sender_name = chat_name
+
     result: dict[str, Any] = {
         "id": f"{prefix}:{msg.get('id', '')}",
         "source": prefix,
         "from": sender_name,
-        "subject": msg.get("chat_name") or "",
+        "subject": chat_name,
         "date": ts_iso,
         "body": msg.get("content") or "",
         "is_from_me": is_from_me,
@@ -162,10 +210,10 @@ def _wa_msg_to_dict(msg: dict, prefix: str) -> dict:
 
     if sender_jid:
         result["sender_jid"] = sender_jid
-    if msg.get("chat_name"):
-        result["chat_name"] = msg["chat_name"]
-    if msg.get("chat_jid"):
-        result["chat_jid"] = msg["chat_jid"]
+    if chat_name:
+        result["chat_name"] = chat_name
+    if chat_jid:
+        result["chat_jid"] = chat_jid
     if msg.get("media_type"):
         result["media_type"] = msg["media_type"]
 
@@ -175,7 +223,7 @@ def _wa_msg_to_dict(msg: dict, prefix: str) -> dict:
 def parse_list_messages_response(text: str, prefix: str) -> list[dict]:
     """Parse structured JSON dicts from whatsapp-mcp list_messages."""
     items = _parse_ndjson(text)
-    return [_wa_msg_to_dict(msg, prefix) for msg in items]
+    return [_wa_msg_to_dict(msg, prefix) for msg in items if msg.get("id")]
 
 
 def _parse_ndjson(text: str) -> list[dict]:
@@ -197,7 +245,7 @@ def _parse_ndjson(text: str) -> list[dict]:
                 items.append(obj)
         except json.JSONDecodeError:
             continue
-    return items
+    return conform(items, [_PAYLOAD])
 
 
 def parse_list_chats_response(text: str, prefix: str) -> list[dict]:
@@ -210,6 +258,8 @@ def parse_list_chats_response(text: str, prefix: str) -> list[dict]:
     results: list[dict] = []
     for chat in data:
         jid = chat.get("jid", "")
+        if not jid:
+            continue
         ts_raw = chat.get("last_message_time", "")
         ts_iso = ts_raw.replace(" ", "T", 1) if ts_raw and "T" not in ts_raw else ts_raw
 
@@ -217,8 +267,8 @@ def parse_list_chats_response(text: str, prefix: str) -> list[dict]:
             "id": f"{prefix}:{jid}",
             "raw_id": jid,
             "source": prefix,
-            "from": chat.get("name") or jid,
-            "subject": chat.get("name") or jid,
+            "from": _chat_label(jid, chat.get("name")) or jid,
+            "subject": _chat_label(jid, chat.get("name")) or jid,
             "date": ts_iso,
             "body": chat.get("last_message") or "",
             "is_group": jid.endswith("@g.us"),
@@ -235,17 +285,22 @@ def parse_message_context_response(text: str, prefix: str) -> dict:
         return {}
     data = items[0]
 
-    target = data.get("message", {})
+    target = data.get("message")
+    if not isinstance(target, dict) or not target.get("id"):
+        logger.warning("Message context response has no message")
+        return {}
     before = data.get("before", [])
     after = data.get("after", [])
 
     messages = [_wa_msg_to_dict(m, prefix) for m in reversed(before)]
-    messages.append(_wa_msg_to_dict(target, prefix))
+    target_msg = _wa_msg_to_dict(target, prefix)
+    messages.append(target_msg)
     messages.extend(_wa_msg_to_dict(m, prefix) for m in after)
+    messages = [m for m in messages if m["id"] != f"{prefix}:"]
 
     return {
         "thread_id": f"{prefix}:{target.get('chat_jid', '')}",
-        "subject": target.get("chat_name", ""),
+        "subject": target_msg["subject"],
         "message_count": len(messages),
         "messages": messages,
     }
@@ -433,6 +488,8 @@ class WhatsAppAdapter(BaseAdapter):
         sender: str | None = None,
         domain: str | None = None,
     ) -> list[dict]:
+        if page_token:
+            raise ValueError(f"WhatsApp listings don't paginate: {page_token!r}")
         if query and query.startswith("chat:"):
             # Direct chat JID query
             chat_jid = query[5:]
@@ -493,7 +550,7 @@ class WhatsAppAdapter(BaseAdapter):
             try:
                 chat_data = json.loads(chat_text)
                 chat_name = chat_data.get("name", raw_id)
-            except json.JSONDecodeError:
+            except (json.JSONDecodeError, AttributeError):
                 chat_name = raw_id
 
             return {
@@ -509,7 +566,10 @@ class WhatsAppAdapter(BaseAdapter):
             "before": 10,
             "after": 10,
         })
-        return parse_message_context_response(text, self.source_prefix)
+        context = parse_message_context_response(text, self.source_prefix)
+        if not context:
+            raise RuntimeError(f"Message not found: {thread_id}")
+        return context
 
     async def download_media(self, msg_id: str) -> dict:
         """Download the media file attached to a WhatsApp message.

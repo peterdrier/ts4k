@@ -62,53 +62,60 @@ def set_config_dir(path: Path, reason: str = "override") -> ConfigDir:
     return _current
 
 
+# Every path-bearing module global in ``ts4k.state``, as module ->
+# {global name: path relative to the config dir}.  This is the ONLY place
+# that knows how state paths derive from the config dir; tests fail if a
+# state module grows a ``Path`` global that isn't listed here.
+PATH_REGISTRY: dict[str, dict[str, str]] = {
+    "batch": {"_CONFIG_DIR": ".", "_BATCH_FILE": "batch.json"},
+    "cache": {
+        "_CONFIG_DIR": ".",
+        "_CACHE_DIR": "cache",
+        "_INDEX_FILE": "cache/index.json",
+        "_BODIES_DIR": "cache/bodies",
+    },
+    "contacts": {"_CONFIG_DIR": ".", "_CONTACTS_FILE": "contacts.json"},
+    "filters": {"_CONFIG_DIR": ".", "_FILTERS_FILE": "filters.json"},
+    "keyed_watermarks": {"_CONFIG_DIR": ".", "_SEED_DIR": "."},
+    "media": {"_CONFIG_DIR": ".", "_MEDIA_DIR": "media"},
+    "meters": {"_CONFIG_DIR": ".", "_METERS_FILE": "meters.json"},
+    "settings": {"_CONFIG_DIR": ".", "_SETTINGS_FILE": "settings.json"},
+    "sources": {"_CONFIG_DIR": ".", "_SOURCES_FILE": "sources.json"},
+    "stats": {"_CONFIG_DIR": ".", "_STATS_FILE": "stats.json"},
+    "watermarks": {"_CONFIG_DIR": ".", "_WM_FILE": "watermarks.json"},
+}
+
+# Modules an MCP ``--context`` rescopes to ``<config>/contexts/<name>/``;
+# sources, contacts, filters and the cache stay global.
+CONTEXT_SCOPED: tuple[str, ...] = ("keyed_watermarks", "stats", "watermarks")
+
+
+@dataclass(frozen=True)
+class StateContext:
+    """One config dir and every state path derived from it."""
+
+    config_dir: Path
+
+    def paths(self, module: str) -> dict[str, Path]:
+        """Return ``{global name: path}`` for a registered state *module*."""
+        return {
+            name: self.config_dir if rel == "." else self.config_dir / rel
+            for name, rel in PATH_REGISTRY[module].items()
+        }
+
+    def apply(self, modules: tuple[str, ...] | None = None) -> None:
+        """Patch the path globals of *modules* (default: all registered)."""
+        import importlib
+
+        for module in modules or tuple(PATH_REGISTRY):
+            mod = importlib.import_module(f"ts4k.state.{module}")
+            for name, path in self.paths(module).items():
+                setattr(mod, name, path)
+
+
 def _apply_to_modules(config_dir: Path) -> None:
     """Patch ``_CONFIG_DIR`` and derived paths on all state modules."""
-    from ts4k.state import (
-        batch, cache, contacts, filters, keyed_watermarks, media, meters,
-        sources, stats, watermarks,
-    )
-
-    # keyed_watermarks
-    keyed_watermarks._CONFIG_DIR = config_dir
-
-    # watermarks
-    watermarks._CONFIG_DIR = config_dir
-    watermarks._WM_FILE = config_dir / "watermarks.json"
-
-    # sources
-    sources._CONFIG_DIR = config_dir
-    sources._SOURCES_FILE = config_dir / "sources.json"
-
-    # filters
-    filters._CONFIG_DIR = config_dir
-    filters._FILTERS_FILE = config_dir / "filters.json"
-
-    # stats
-    stats._CONFIG_DIR = config_dir
-    stats._STATS_FILE = config_dir / "stats.json"
-
-    # contacts
-    contacts._CONFIG_DIR = config_dir
-    contacts._CONTACTS_FILE = config_dir / "contacts.json"
-
-    # batch
-    batch._CONFIG_DIR = config_dir
-    batch._BATCH_FILE = config_dir / "batch.json"
-
-    # cache
-    cache._CONFIG_DIR = config_dir
-    cache_dir = config_dir / "cache"
-    cache._CACHE_DIR = cache_dir
-    cache._INDEX_FILE = cache_dir / "index.json"
-
-    # media
-    media._CONFIG_DIR = config_dir
-    media._MEDIA_DIR = config_dir / "media"
-
-    # meters
-    meters._CONFIG_DIR = config_dir
-    meters._METERS_FILE = config_dir / "meters.json"
+    StateContext(config_dir).apply()
 
 
 def reset() -> None:

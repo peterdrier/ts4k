@@ -454,7 +454,10 @@ class CarddavAdapter:
                     f"re-run ts4k src add."
                 )
             resp.raise_for_status()
-            return ET.fromstring(resp.content), str(resp.url)
+            try:
+                return ET.fromstring(resp.content), str(resp.url)
+            except ET.ParseError as exc:
+                raise RuntimeError(f"CardDAV server sent unreadable XML: {exc}") from exc
         raise RuntimeError(
             f"Too many redirects ({_MAX_REDIRECTS}) fetching {url} for "
             f"{self._config.email} — the CardDAV server may be misconfigured"

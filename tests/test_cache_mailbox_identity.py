@@ -80,10 +80,10 @@ class TestCacheMailboxGate:
         """v2 entries carry no mailbox to validate — discarded via the
         SCHEMA_VERSION bump rather than misread."""
         cache.store_header("o:1", HDR, provider="o365", mailbox="a@corp.com")
-        index = json.loads(cache._INDEX_FILE.read_text(encoding="utf-8"))
-        index["messages"]["o:old"] = {
+        # A v2 entry arriving via the legacy JSON index is imported as stale.
+        index = {"messages": {"o:old": {
             **HDR, "_schema_version": 2, "_cached_at": "2026-01-01T00:00:00Z",
-        }
+        }}}
         cache._INDEX_FILE.write_text(json.dumps(index), encoding="utf-8")
 
         assert cache.get_header("o:old") is None

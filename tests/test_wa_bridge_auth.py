@@ -406,5 +406,7 @@ def test_config_file_path_is_expanded(monkeypatch, tmp_path):
     monkeypatch.delenv("WHATSAPP_API_TOKEN", raising=False)
     monkeypatch.delenv("WHATSAPP_API_TOKEN_FILE", raising=False)
     monkeypatch.setenv("HOME", str(tmp_path))
+    # Windows' expanduser reads USERPROFILE, not HOME.
+    monkeypatch.setenv("USERPROFILE", str(tmp_path))
     (tmp_path / "api_token").write_text("tilde-token")
     assert auth.resolve_bridge_token(token_file="~/api_token") == "tilde-token"

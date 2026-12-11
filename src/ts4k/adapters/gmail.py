@@ -27,6 +27,7 @@ from pathlib import Path
 from typing import Any
 
 from ts4k.adapters.base import BaseAdapter
+from ts4k.core.safe import conform, odata_datetime, require, search_term
 
 logger = logging.getLogger(__name__)
 
@@ -53,6 +54,19 @@ class GmailAdapterConfig:
 # ---------------------------------------------------------------------------
 # Response converters — pure functions, easy to test
 # ---------------------------------------------------------------------------
+
+# Expected shapes of API payloads (see ``core.safe.conform``).
+_PART: dict = {
+    "mimeType": str,
+    "filename": str,
+    "headers": [{"name": str, "value": str}],
+    "body": {"data": str, "attachmentId": str, "size": int},
+}
+_PART["parts"] = [_PART]
+_MESSAGE = {
+    "id": str, "threadId": str, "snippet": str, "labelIds": [str],
+    "internalDate": (str, int), "sizeEstimate": int, "payload": _PART,
+}
 
 
 def _get_header(headers: list[dict], name: str) -> str:
@@ -162,27 +176,29 @@ def _extract_attachments(payload: dict) -> list[dict]:
     """Extract attachment metadata from a Gmail API payload tree.
 
     Returns a list of dicts with ``filename``, ``mime_type``, ``size``.
-    Skips inline parts (no filename).
+    Skips inline parts (no filename).  List position is the attachment
+    index ``download_media`` takes.
     """
-    attachments: list[dict] = []
-    parts = payload.get("parts", [])
+    return [
+        {
+            "filename": part.get("filename", ""),
+            "mime_type": part.get("mimeType", ""),
+            "size": part.get("body", {}).get("size", 0),
+        }
+        for part in _attachment_parts(payload)
+    ]
 
-    for part in parts:
-        filename = part.get("filename", "")
-        if filename:
-            body = part.get("body", {})
-            attachments.append(
-                {
-                    "filename": filename,
-                    "mime_type": part.get("mimeType", ""),
-                    "size": body.get("size", 0),
-                }
-            )
+
+def _attachment_parts(payload: dict) -> list[dict]:
+    """Raw payload parts that carry a filename, depth-first."""
+    found: list[dict] = []
+    for part in payload.get("parts", []):
+        if part.get("filename", ""):
+            found.append(part)
         # Recurse into nested multipart.
         if "multipart" in part.get("mimeType", ""):
-            attachments.extend(_extract_attachments(part))
-
-    return attachments
+            found.extend(_attachment_parts(part))
+    return found
 
 
 def _internal_date_to_iso(internal_date: str | int | None) -> str:
@@ -193,7 +209,7 @@ def _internal_date_to_iso(internal_date: str | int | None) -> str:
         epoch_ms = int(internal_date)
         dt = datetime.fromtimestamp(epoch_ms / 1000, tz=timezone.utc)
         return dt.strftime("%Y-%m-%dT%H:%M:%SZ")
-    except (ValueError, TypeError, OSError):
+    except (ValueError, TypeError, OSError, OverflowError):
         return ""
 
 
@@ -202,6 +218,7 @@ def _msg_to_headers(msg: dict, prefix: str) -> dict:
 
     Returns dict with: id, thread_id, from, subject, date, snippet, source.
     """
+    msg = require(msg, _MESSAGE, "message")
     headers = msg.get("payload", {}).get("headers", [])
     msg_id = msg.get("id", "")
     thread_id = msg.get("threadId", "")
@@ -232,6 +249,7 @@ def _msg_to_full(msg: dict, prefix: str, prefer_html: bool = False) -> dict:
     Returns dict with: id, from, subject, date, body, and optional
     to, cc, message_id, attachments.
     """
+    msg = require(msg, _MESSAGE, "message")
     payload = msg.get("payload", {})
     headers = payload.get("headers", [])
     msg_id = msg.get("id", "")
@@ -245,6 +263,7 @@ def _msg_to_full(msg: dict, prefix: str, prefer_html: bool = False) -> dict:
         "date": _internal_date_to_iso(msg.get("internalDate")),
         "body": _decode_body(payload, prefer_html=prefer_html),
         "source": prefix,
+        "unread": "UNREAD" in msg.get("labelIds", []),
     }
 
     to = _get_header(headers, "To")
@@ -271,12 +290,13 @@ def _thread_to_dict(thread: dict, prefix: str) -> dict:
 
     Returns dict with: thread_id, subject, message_count, messages.
     """
+    thread = require(thread, {"id": str, "messages": [_MESSAGE]}, "thread")
     thread_id = thread.get("id", "")
     messages_raw = thread.get("messages", [])
 
     messages = []
     subject = ""
-    for i, msg in enumerate(messages_raw):
+    for i, msg in enumerate(m for m in messages_raw if m.get("id")):
         full = _msg_to_full(msg, prefix)
         full["index"] = i + 1
         if i == 0 and full.get("subject"):
@@ -397,6 +417,10 @@ class GmailAdapter(BaseAdapter):
         ``after:<epoch>`` when *since* is given.
         """
         if since:
+            # Epoch seconds or an ISO timestamp — nothing that could append
+            # search operators of its own.
+            if not (since.isascii() and since.isdigit()):
+                odata_datetime(since)
             query = f"after:{since}"
         else:
             query = "newer_than:1d"
@@ -427,10 +451,12 @@ class GmailAdapter(BaseAdapter):
         parts = []
         if query:
             parts.append(query)
+        # A sender/domain is one search token; whitespace or quotes in it
+        # would append operators of their own and widen the search.
         if sender:
-            parts.append(f"from:{sender}")
+            parts.append(f"from:{search_term(sender, 'sender')}")
         elif domain:
-            parts.append(f"from:@{domain}")
+            parts.append(f"from:@{search_term(domain, 'domain')}")
         effective_query = " ".join(parts) if parts else "in:inbox"
 
         # Step 1: Get message IDs.
@@ -446,7 +472,11 @@ class GmailAdapter(BaseAdapter):
             lambda: service.users().messages().list(**list_args).execute()
         )
 
-        message_ids = [m["id"] for m in list_result.get("messages", [])]
+        list_result = require(
+            list_result, {"messages": [{"id": str}], "nextPageToken": str},
+            "message list",
+        )
+        message_ids = [m["id"] for m in list_result.get("messages", []) if m.get("id")]
         if not message_ids:
             return []
 
@@ -564,7 +594,10 @@ class GmailAdapter(BaseAdapter):
             )
         await asyncio.to_thread(batch.execute)
 
-        header_dicts = [_msg_to_headers(msg, self._prefix) for msg in results]
+        header_dicts = [
+            _msg_to_headers(msg, self._prefix)
+            for msg in conform(results, [_MESSAGE]) if msg.get("id")
+        ]
         return header_dicts, failed_ids
 
     async def read_message(self, msg_id: str, prefer_html: bool = False) -> dict:
@@ -579,6 +612,9 @@ class GmailAdapter(BaseAdapter):
                 format="full",
             ).execute()
         )
+        msg = require(msg, _MESSAGE, "message")
+        if not msg.get("id"):
+            raise ValueError("malformed message response")
         full = _msg_to_full(msg, self._prefix, prefer_html=prefer_html)
 
         # Resolve an externalized preferred body part. The preferred part's
@@ -631,6 +667,61 @@ class GmailAdapter(BaseAdapter):
             ).execute()
         )
         return _thread_to_dict(thread, self._prefix)
+
+    async def download_media(self, msg_id: str, attachment_index: int = 0) -> dict:
+        """Download attachment *attachment_index* of a message into the media store.
+
+        Order matches the ``attachments`` list of :meth:`read_message`.  The
+        listed size is checked before any bytes are fetched and the decoded
+        size again while writing.  Returns the ``BaseAdapter.download_media``
+        dict; ``file_path`` is already inside ts4k's media store.
+        """
+        from ts4k.core.safe import quote_path_segment
+        from ts4k.state import media
+
+        service = self._require_service()
+        raw_id = self._strip_prefix(msg_id)
+        # The client library encodes path params but passes "." / ".." on.
+        quote_path_segment(raw_id)
+
+        msg = await asyncio.to_thread(
+            lambda: service.users().messages().get(
+                userId="me", id=raw_id, format="full",
+            ).execute()
+        )
+        msg = require(msg, _MESSAGE, "message")
+        parts = _attachment_parts(msg.get("payload", {}))
+        err = media.check_attachment_index(attachment_index, [
+            (p.get("filename", ""), p.get("body", {}).get("size", 0)) for p in parts
+        ])
+        if err:
+            return {"success": False, "file_path": None, "message": err}
+        part = parts[attachment_index]
+        body = part.get("body", {})
+        limit = media.MAX_ATTACHMENT_BYTES
+        if int(body.get("size") or 0) > limit:
+            return {"success": False, "file_path": None,
+                    "message": media.too_large_message(limit)}
+
+        data = body.get("data")
+        if not data:
+            attachment_id = body.get("attachmentId", "")
+            quote_path_segment(attachment_id)
+            fetched = await asyncio.to_thread(
+                lambda: service.users().messages().attachments().get(
+                    userId="me", messageId=raw_id, id=attachment_id,
+                ).execute()
+            )
+            data = require(fetched, {"data": str}, "attachment").get("data", "")
+        try:
+            with media.MediaWriter(msg_id, part.get("filename", ""), limit) as out:
+                out.write(base64.urlsafe_b64decode(data))
+        except media.AttachmentTooLarge as exc:
+            return {"success": False, "file_path": None, "message": str(exc)}
+        return {
+            "success": True, "file_path": str(out.path), "message": "",
+            "filename": part.get("filename", ""), "mime_type": part.get("mimeType", ""),
+        }
 
     # -- Mailbox stats -------------------------------------------------------
 

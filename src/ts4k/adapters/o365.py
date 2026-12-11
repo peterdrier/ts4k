@@ -35,8 +35,26 @@ import asyncio
 import logging
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
+from email.utils import parsedate_to_datetime
 from pathlib import Path
 from typing import Any
+from urllib.parse import unquote, urlsplit
+
+from ts4k.core.normalize import utc_date
+from ts4k.core.safe import (
+    conform,
+    ensure_same_origin,
+    escape_kql,
+    escape_odata_string,
+    odata_datetime,
+    quote_path_segment,
+    require,
+    search_term,
+)
+
+# Pagination links are only ever followed on Graph itself (see
+# ``ensure_same_origin``) — they carry the client's bearer token.
+_GRAPH_ORIGIN = "https://graph.microsoft.com"
 
 import httpx
 
@@ -51,8 +69,42 @@ _LIST_SELECT = (
 )
 _READ_SELECT = (
     "id,subject,from,receivedDateTime,body,toRecipients,"
-    "ccRecipients,conversationId,hasAttachments,internetMessageId"
+    "ccRecipients,conversationId,hasAttachments,internetMessageId,isRead"
 )
+
+
+# Thread operations: Graph JSON batching takes at most 20 requests per call.
+_BATCH_SIZE = 20
+_MAX_ATTEMPTS = 4
+_MAX_RETRY_WAIT = 60  # seconds; a longer Retry-After is reported, not slept
+_THROTTLED = (429, 503)
+_THREAD_STATUS = {
+    "archive": "archived", "unarchive": "unarchived", "read": "marked_read",
+    "unread": "marked_unread", "trash": "trashed", "label": "labeled",
+    "unlabel": "unlabeled",
+}
+# action -> (folder to test, destination, whether to move what is in that folder
+# or what is not).  Archiving moves only inbox mail, so sent copies stay put —
+# the equivalent of Gmail removing the INBOX label.
+_THREAD_MOVES = {
+    "archive": ("inbox", "archive", True),
+    "unarchive": ("archive", "inbox", True),
+    "trash": ("deleteditems", "deleteditems", False),
+}
+
+
+def _retry_delay(headers: Any, attempt: int) -> float:
+    """Seconds to wait from ``Retry-After`` (seconds or HTTP date), else backoff."""
+    value = next((v for k, v in headers.items() if k.lower() == "retry-after"), None)
+    if value is not None:
+        if str(value).strip().isdecimal():
+            return int(str(value).strip())
+        try:
+            when = parsedate_to_datetime(str(value))
+            return max(0.0, (when - datetime.now(timezone.utc)).total_seconds())
+        except (TypeError, ValueError):
+            pass
+    return 2 ** attempt
 
 
 # ---------------------------------------------------------------------------
@@ -82,6 +134,22 @@ class O365AdapterConfig:
 # ---------------------------------------------------------------------------
 # Response converters — dict from Graph API JSON
 # ---------------------------------------------------------------------------
+
+
+# Expected shapes of API payloads (see ``core.safe.conform``).
+_ADDRESS = {"name": str, "address": str}
+_RECIPIENT = {"emailAddress": _ADDRESS, **_ADDRESS}
+_MESSAGE = {
+    "id": str, "conversationId": str, "subject": str, "bodyPreview": str,
+    "receivedDateTime": utc_date, "internetMessageId": str,
+    "from": _RECIPIENT, "toRecipients": [_RECIPIENT], "ccRecipients": [_RECIPIENT],
+    "body": lambda v: v if isinstance(v, str) else conform(v, {"content": str}),
+}
+
+
+def _next_link(data: Any) -> str | None:
+    link = data.get("@odata.nextLink") if isinstance(data, dict) else None
+    return link if isinstance(link, str) else None
 
 
 def _format_email_address(ea: dict) -> str:
@@ -115,12 +183,11 @@ def _list_response_to_dicts(data: dict | list, prefix: str) -> list[dict]:
     Accepts ``{"value": [...]}`` wrapping or a bare array ``[...]``.
     """
     items = data.get("value", data) if isinstance(data, dict) else data
-    if not isinstance(items, list):
-        return []
-
     results: list[dict] = []
-    for msg in items:
+    for msg in conform(items, [_MESSAGE]) or []:
         raw_id = msg.get("id", "")
+        if not raw_id:
+            continue
         conv_id = msg.get("conversationId", "")
 
         results.append({
@@ -145,8 +212,9 @@ def _message_to_dict(data: dict, prefix: str) -> dict:
         return {}
 
     # Handle wrapped responses (sometimes {"value": {...}})
-    if "value" in data and isinstance(data["value"], dict):
+    if isinstance(data, dict) and isinstance(data.get("value"), dict):
         data = data["value"]
+    data = require(data, _MESSAGE, "message")
 
     raw_id = data.get("id", "")
     conv_id = data.get("conversationId", "")
@@ -168,6 +236,7 @@ def _message_to_dict(data: dict, prefix: str) -> dict:
         "date": data.get("receivedDateTime", ""),
         "body": body,
         "has_attachments": data.get("hasAttachments", False),
+        "unread": not data.get("isRead", True),
     }
 
     to_recip = data.get("toRecipients")
@@ -193,7 +262,7 @@ def _message_to_dict(data: dict, prefix: str) -> dict:
 def _build_sender_filter(sender: str | None) -> str | None:
     """Build a Graph API ``$filter`` clause for exact sender match."""
     if sender:
-        return f"from/emailAddress/address eq '{sender}'"
+        return f"from/emailAddress/address eq '{escape_odata_string(sender)}'"
     return None
 
 
@@ -204,7 +273,7 @@ def _build_domain_search(domain: str | None) -> str | None:
     so domain filtering must use KQL ``$search`` instead of ``$filter``.
     """
     if domain:
-        return f'"from:@{domain}"'
+        return f'"from:@{escape_kql(search_term(domain, "domain"))}"'
     return None
 
 
@@ -230,7 +299,7 @@ class O365Adapter(BaseAdapter):
         Returns ``/me`` for personal mailbox, ``/users/{mailbox}`` for shared.
         """
         if self._config.mailbox:
-            return f"/users/{self._config.mailbox}"
+            return f"/users/{quote_path_segment(self._config.mailbox)}"
         return "/me"
 
     # -- Lifecycle ----------------------------------------------------------
@@ -332,7 +401,7 @@ class O365Adapter(BaseAdapter):
             return results
 
         # Standard path: $filter for time + optional sender
-        filter_parts = [f"receivedDateTime ge {since}"]
+        filter_parts = [f"receivedDateTime ge {odata_datetime(since)}"]
         sender_filter = _build_sender_filter(sender)
         if sender_filter:
             filter_parts.append(sender_filter)
@@ -359,10 +428,11 @@ class O365Adapter(BaseAdapter):
         are collected or the server runs out of pages."""
         extra: list[dict] = []
         client = self._require_client()
-        while needed > 0 and isinstance(data, dict):
-            next_link = data.get("@odata.nextLink")
+        while needed > 0:
+            next_link = _next_link(data)
             if not next_link:
                 break
+            ensure_same_origin(next_link, _GRAPH_ORIGIN)
             if headers:
                 resp = await client.get(next_link, headers=headers)
             else:
@@ -390,6 +460,12 @@ class O365Adapter(BaseAdapter):
         if use_next_link:
             # @odata.nextLink is a complete URL — call it as-is.
             client = self._require_client()
+            # The token may come from the agent: never send the bearer
+            # token anywhere but this mailbox's message collection on Graph.
+            ensure_same_origin(page_token, _GRAPH_ORIGIN)
+            expected = unquote(f"/v1.0{self._base_url()}/messages").lower()
+            if unquote(urlsplit(page_token).path).lower() != expected:
+                raise ValueError(f"page token is not a link for this mailbox: {page_token!r}")
             headers = {"ConsistencyLevel": "eventual"}
             resp = await client.get(page_token, headers=headers)
             resp.raise_for_status()
@@ -402,6 +478,8 @@ class O365Adapter(BaseAdapter):
             }
 
             if page_token:
+                if not (page_token.isascii() and page_token.isdigit()):
+                    raise ValueError(f"invalid page token: {page_token!r}")
                 params["$skip"] = page_token
 
             # Sender-only filter via $filter (exact match). Graph permits
@@ -410,7 +488,7 @@ class O365Adapter(BaseAdapter):
             # $orderby instead returns oldest-first and small $top values
             # truncate to the wrong end.
             sender_filter = _build_sender_filter(sender)
-            if sender_filter and not query:
+            if sender_filter and not query and not domain:
                 params["$filter"] = (
                     f"receivedDateTime ge 1900-01-01T00:00:00Z and {sender_filter}"
                 )
@@ -425,11 +503,19 @@ class O365Adapter(BaseAdapter):
             # free-text query therefore folds into the KQL string instead of
             # using $filter.
             if query and sender:
-                params["$search"] = f'"from:{sender} {query}"'
+                params["$search"] = (
+                    f'"from:{escape_kql(search_term(sender, "sender"))} {escape_kql(query)}"'
+                )
             elif query and domain_search:
-                params["$search"] = f'"from:@{domain} {query}"'
+                params["$search"] = (
+                    f'"from:@{escape_kql(search_term(domain, "domain"))} {escape_kql(query)}"'
+                )
             elif query:
-                params["$search"] = f'"{query}"'
+                params["$search"] = f'"{escape_kql(query)}"'
+            elif sender and domain_search:
+                # $filter can't ride along with $search; the sender implies
+                # the narrower search.
+                params["$search"] = f'"from:{escape_kql(search_term(sender, "sender"))}"'
             elif domain_search:
                 params["$search"] = domain_search
 
@@ -452,8 +538,8 @@ class O365Adapter(BaseAdapter):
             results.sort(key=lambda m: m.get("date", ""), reverse=True)
 
         # Pagination: prefer @odata.nextLink, fall back to $skip offset
-        next_link = data.get("@odata.nextLink") if isinstance(data, dict) else None
-        if next_link:
+        next_link = _next_link(data)
+        if next_link and results:
             results[-1]["_next_page_token"] = next_link
         elif results and len(results) == count and not use_next_link:
             next_offset = int(page_token or 0) + len(results)
@@ -468,9 +554,12 @@ class O365Adapter(BaseAdapter):
         params = {"$select": _READ_SELECT}
 
         data = await self._get(
-            f"{self._base_url()}/messages/{raw_id}", params
+            f"{self._base_url()}/messages/{quote_path_segment(raw_id)}", params
         )
-        return _message_to_dict(data, self.source_prefix)
+        message = _message_to_dict(data, self.source_prefix)
+        if not message.get("raw_id"):
+            raise ValueError("malformed message response")
+        return message
 
     async def read_thread(self, thread_id: str) -> dict:
         """Read an O365 conversation by conversationId.
@@ -482,7 +571,7 @@ class O365Adapter(BaseAdapter):
         raw_id = _strip_prefix(thread_id, self.source_prefix)
 
         params = {
-            "$filter": f"conversationId eq '{raw_id}'",
+            "$filter": f"conversationId eq '{escape_odata_string(raw_id)}'",
             "$select": _READ_SELECT,
         }
         # $filter on conversationId requires ConsistencyLevel and is
@@ -494,10 +583,10 @@ class O365Adapter(BaseAdapter):
         )
 
         items = data.get("value", data) if isinstance(data, dict) else data
-        if not isinstance(items, list):
-            items = []
-
-        messages = [_message_to_dict(m, self.source_prefix) for m in items]
+        messages = [
+            _message_to_dict(m, self.source_prefix)
+            for m in conform(items, [_MESSAGE]) or [] if m.get("id")
+        ]
         messages.sort(key=lambda m: m.get("date", ""))
         subject = messages[0].get("subject", "") if messages else ""
 
@@ -506,6 +595,53 @@ class O365Adapter(BaseAdapter):
             "subject": subject,
             "message_count": len(messages),
             "messages": messages,
+        }
+
+    async def download_media(self, msg_id: str, attachment_index: int = 0) -> dict:
+        """Download attachment *attachment_index* of a message into the media store.
+
+        Lists attachment metadata (never ``contentBytes``), checks the listed
+        size, then streams ``$value`` with the cap enforced per chunk.
+        Returns the ``BaseAdapter.download_media`` dict; ``file_path`` is
+        already inside ts4k's media store.
+        """
+        from ts4k.state import media
+
+        raw_id = _strip_prefix(msg_id, self.source_prefix)
+        msg_path = f"{self._base_url()}/messages/{quote_path_segment(raw_id)}"
+        data = await self._get(
+            f"{msg_path}/attachments", {"$select": "id,name,size,contentType"}
+        )
+        items = data.get("value", []) if isinstance(data, dict) else []
+        err = media.check_attachment_index(
+            attachment_index, [(a.get("name", ""), a.get("size", 0)) for a in items]
+        )
+        if err:
+            return {"success": False, "file_path": None, "message": err}
+        att = items[attachment_index]
+        if att.get("@odata.type", "").endswith("referenceAttachment"):
+            return {"success": False, "file_path": None,
+                    "message": "attachment is a cloud link; nothing to download"}
+        limit = media.MAX_ATTACHMENT_BYTES
+        if int(att.get("size") or 0) > limit:
+            return {"success": False, "file_path": None,
+                    "message": media.too_large_message(limit)}
+
+        url = f"{msg_path}/attachments/{quote_path_segment(att.get('id', ''))}/$value"
+        client = self._require_client()
+        try:
+            with media.MediaWriter(msg_id, att.get("name", ""), limit) as out:
+                async with client.stream("GET", url) as resp:
+                    resp.raise_for_status()
+                    if int(resp.headers.get("content-length") or 0) > limit:
+                        raise media.AttachmentTooLarge(media.too_large_message(limit))
+                    async for chunk in resp.aiter_bytes():
+                        out.write(chunk)
+        except media.AttachmentTooLarge as exc:
+            return {"success": False, "file_path": None, "message": str(exc)}
+        return {
+            "success": True, "file_path": str(out.path), "message": "",
+            "filename": att.get("name", ""), "mime_type": att.get("contentType", ""),
         }
 
     # -- Mailbox stats ------------------------------------------------------
@@ -521,7 +657,7 @@ class O365Adapter(BaseAdapter):
 
         items = data.get("value", []) if isinstance(data, dict) else []
         labels = []
-        for folder in items:
+        for folder in conform(items, [{"displayName": str}]) or []:
             name = folder.get("displayName", "")
             if name in self._FOLDER_NAMES:
                 labels.append({
@@ -573,7 +709,7 @@ class O365Adapter(BaseAdapter):
         self._check_modify("archive")
         raw_id = _strip_prefix(msg_id, self.source_prefix)
         await self._post(
-            f"{self._base_url()}/messages/{raw_id}/move",
+            f"{self._base_url()}/messages/{quote_path_segment(raw_id)}/move",
             json={"destinationId": "archive"},
         )
         return {"id": f"{self._prefix}:{raw_id}", "status": "archived"}
@@ -582,7 +718,7 @@ class O365Adapter(BaseAdapter):
         self._check_modify("unarchive")
         raw_id = _strip_prefix(msg_id, self.source_prefix)
         await self._post(
-            f"{self._base_url()}/messages/{raw_id}/move",
+            f"{self._base_url()}/messages/{quote_path_segment(raw_id)}/move",
             json={"destinationId": "inbox"},
         )
         return {"id": f"{self._prefix}:{raw_id}", "status": "unarchived"}
@@ -591,7 +727,7 @@ class O365Adapter(BaseAdapter):
         self._check_modify("mark_read")
         raw_id = _strip_prefix(msg_id, self.source_prefix)
         await self._patch(
-            f"{self._base_url()}/messages/{raw_id}",
+            f"{self._base_url()}/messages/{quote_path_segment(raw_id)}",
             json={"isRead": True},
         )
         return {"id": f"{self._prefix}:{raw_id}", "status": "marked_read"}
@@ -600,7 +736,7 @@ class O365Adapter(BaseAdapter):
         self._check_modify("mark_unread")
         raw_id = _strip_prefix(msg_id, self.source_prefix)
         await self._patch(
-            f"{self._base_url()}/messages/{raw_id}",
+            f"{self._base_url()}/messages/{quote_path_segment(raw_id)}",
             json={"isRead": False},
         )
         return {"id": f"{self._prefix}:{raw_id}", "status": "marked_unread"}
@@ -611,14 +747,14 @@ class O365Adapter(BaseAdapter):
         raw_id = _strip_prefix(msg_id, self.source_prefix)
         # Get current categories, then add
         msg = await self._get(
-            f"{self._base_url()}/messages/{raw_id}",
+            f"{self._base_url()}/messages/{quote_path_segment(raw_id)}",
             {"$select": "categories"},
         )
         categories = list(msg.get("categories", []))
         if label not in categories:
             categories.append(label)
         await self._patch(
-            f"{self._base_url()}/messages/{raw_id}",
+            f"{self._base_url()}/messages/{quote_path_segment(raw_id)}",
             json={"categories": categories},
         )
         return {"id": f"{self._prefix}:{raw_id}", "status": "labeled", "label": label}
@@ -628,12 +764,12 @@ class O365Adapter(BaseAdapter):
         self._check_modify("uncategorize")
         raw_id = _strip_prefix(msg_id, self.source_prefix)
         msg = await self._get(
-            f"{self._base_url()}/messages/{raw_id}",
+            f"{self._base_url()}/messages/{quote_path_segment(raw_id)}",
             {"$select": "categories"},
         )
         categories = [c for c in msg.get("categories", []) if c != label]
         await self._patch(
-            f"{self._base_url()}/messages/{raw_id}",
+            f"{self._base_url()}/messages/{quote_path_segment(raw_id)}",
             json={"categories": categories},
         )
         return {"id": f"{self._prefix}:{raw_id}", "status": "unlabeled", "label": label}
@@ -642,7 +778,7 @@ class O365Adapter(BaseAdapter):
         """Find a folder ID by name, optionally creating it."""
         data = await self._get(
             f"{self._base_url()}/mailFolders",
-            {"$filter": f"displayName eq '{folder_name.replace(chr(39), chr(39)*2)}'"},
+            {"$filter": f"displayName eq '{escape_odata_string(folder_name)}'"},
         )
         folders = data.get("value", [])
         if folders:
@@ -661,7 +797,7 @@ class O365Adapter(BaseAdapter):
         raw_id = _strip_prefix(msg_id, self.source_prefix)
         folder_id = await self._resolve_folder_id(folder_name, create=True)
         await self._post(
-            f"{self._base_url()}/messages/{raw_id}/move",
+            f"{self._base_url()}/messages/{quote_path_segment(raw_id)}/move",
             json={"destinationId": folder_id},
         )
         return {"id": f"{self._prefix}:{raw_id}", "status": "moved", "folder": folder_name}
@@ -670,10 +806,163 @@ class O365Adapter(BaseAdapter):
         self._check_modify("trash")
         raw_id = _strip_prefix(msg_id, self.source_prefix)
         await self._post(
-            f"{self._base_url()}/messages/{raw_id}/move",
+            f"{self._base_url()}/messages/{quote_path_segment(raw_id)}/move",
             json={"destinationId": "deleteditems"},
         )
         return {"id": f"{self._prefix}:{raw_id}", "status": "trashed"}
+
+    # -- Thread operations --------------------------------------------------
+
+    async def modify_thread(
+        self, thread_id: str, action: str, label: str | None = None
+    ) -> dict:
+        """Apply *action* to every message sharing a ``conversationId``.
+
+        Graph has no conversation-level modify, so this sends one request per
+        message, 20 to a ``$batch`` call.  Raises ``RuntimeError`` when any
+        message could not be changed.
+        """
+        self._check_modify(action)
+        if action not in _THREAD_STATUS:
+            raise ValueError(f"Action {action!r} is not supported at thread level")
+        if action in ("label", "unlabel") and not label:
+            raise ValueError(f"{action} requires a label")
+
+        raw_id = _strip_prefix(thread_id, self.source_prefix)
+        messages = await self._conversation_messages(raw_id)
+        if not messages:
+            raise ValueError(f"no messages in conversation {raw_id!r}")
+        await self._run_batches(
+            await self._thread_requests(messages, action, label), action
+        )
+
+        result = {"id": f"{self._prefix}:{raw_id}", "status": _THREAD_STATUS[action]}
+        if action in ("label", "unlabel"):
+            result["label"] = label
+        return result
+
+    async def _send_retrying(self, method: str, url: str, **kwargs: Any) -> httpx.Response:
+        """One request, waiting out throttling responses."""
+        client = self._require_client()
+        for attempt in range(_MAX_ATTEMPTS):
+            resp = await client.request(method, url, **kwargs)
+            if resp.status_code not in _THROTTLED or attempt == _MAX_ATTEMPTS - 1:
+                break
+            delay = _retry_delay(resp.headers, attempt)
+            if delay > _MAX_RETRY_WAIT:
+                break
+            await asyncio.sleep(delay)
+        return resp
+
+    async def _get_json(self, url: str, **kwargs: Any) -> dict:
+        resp = await self._send_retrying("GET", url, **kwargs)
+        resp.raise_for_status()
+        return resp.json()
+
+    async def _conversation_messages(self, conversation_id: str) -> list[dict]:
+        """Every message of a conversation, across all folders and pages."""
+        headers = {"ConsistencyLevel": "eventual"}
+        data = await self._get_json(
+            f"{self._base_url()}/messages",
+            params={
+                "$filter": f"conversationId eq '{escape_odata_string(conversation_id)}'",
+                "$select": "id,parentFolderId,categories",
+                "$top": "100",
+            },
+            headers=headers,
+        )
+        messages = list(data.get("value", []))
+        while next_link := data.get("@odata.nextLink"):
+            ensure_same_origin(next_link, _GRAPH_ORIGIN)
+            data = await self._get_json(next_link, headers=headers)
+            messages.extend(data.get("value", []))
+        return messages
+
+    async def _thread_requests(
+        self, messages: list[dict], action: str, label: str | None
+    ) -> list[dict]:
+        """The batch sub-requests *action* needs; unchanged messages are left out."""
+        def url(msg: dict) -> str:
+            return f"{self._base_url()}/messages/{quote_path_segment(msg['id'])}"
+
+        if action in ("read", "unread"):
+            body = {"isRead": action == "read"}
+            return [{"method": "PATCH", "url": url(m), "body": body} for m in messages]
+
+        if action in ("label", "unlabel"):
+            requests = []
+            for msg in messages:
+                current = list(msg.get("categories") or [])
+                wanted = [c for c in current if c != label]
+                if action == "label":
+                    wanted = current if label in current else [*current, label]
+                if wanted != current:
+                    requests.append({"method": "PATCH", "url": url(msg),
+                                     "body": {"categories": wanted}})
+            return requests
+
+        folder, destination, in_folder = _THREAD_MOVES[action]
+        folder_id = (await self._get_json(
+            f"{self._base_url()}/mailFolders/{folder}", params={"$select": "id"}
+        ))["id"]
+        return [
+            {"method": "POST", "url": f"{url(m)}/move",
+             "body": {"destinationId": destination}}
+            for m in messages
+            if (m.get("parentFolderId") == folder_id) == in_folder
+        ]
+
+    async def _run_batches(self, requests: list[dict], action: str) -> None:
+        """Send *requests* through ``$batch``, retrying only the throttled ones."""
+        failures: list[str] = []  # one reason per failed message
+        for start in range(0, len(requests), _BATCH_SIZE):
+            pending = {
+                str(i): {"id": str(i), "headers": {"Content-Type": "application/json"}, **r}
+                for i, r in enumerate(requests[start:start + _BATCH_SIZE])
+            }
+            for attempt in range(_MAX_ATTEMPTS):
+                try:
+                    resp = await self._send_retrying(
+                        "POST", "/$batch", json={"requests": list(pending.values())}
+                    )
+                    resp.raise_for_status()
+                    replies = {r["id"]: r for r in resp.json()["responses"]}
+                except httpx.HTTPStatusError as exc:
+                    failures += [f"HTTP {exc.response.status_code}"] * len(pending)
+                    break
+                except (httpx.HTTPError, ValueError, KeyError) as exc:
+                    failures += [type(exc).__name__] * len(pending)
+                    break
+
+                throttled: dict[str, dict] = {}
+                delays: list[float] = []
+                for key, request in pending.items():
+                    reply = replies.get(key)
+                    status = reply.get("status", 0) if reply else 0
+                    if 200 <= status < 300:
+                        continue
+                    if status in _THROTTLED:
+                        throttled[key] = request
+                        delays.append(_retry_delay(reply.get("headers") or {}, attempt))
+                        continue
+                    error = ((reply or {}).get("body") or {}).get("error") or {}
+                    reason = f"HTTP {status} {error.get('code', '')}" if reply else "no response"
+                    failures.append(reason.strip())
+
+                pending = throttled
+                if not pending:
+                    break
+                if attempt == _MAX_ATTEMPTS - 1 or max(delays) > _MAX_RETRY_WAIT:
+                    failures += ["HTTP 429 throttled"] * len(pending)
+                    break
+                await asyncio.sleep(max(delays))
+
+        if failures:
+            raise RuntimeError(
+                f"{action}: {len(failures)} of {len(requests)} messages failed "
+                f"({', '.join(sorted(set(failures)))}); "
+                f"{len(requests) - len(failures)} succeeded"
+            )
 
     # -- Draft methods (require level >= DRAFT) -----------------------------
 
@@ -705,7 +994,7 @@ class O365Adapter(BaseAdapter):
             raw_id = _strip_prefix(reply_to_message_id, self.source_prefix)
             comment = "<br>".join(html.escape(body).splitlines())
             result = await self._post(
-                f"{self._base_url()}/messages/{raw_id}/createReply",
+                f"{self._base_url()}/messages/{quote_path_segment(raw_id)}/createReply",
                 json={"message": {"toRecipients": recipients}, "comment": comment},
             )
         else:

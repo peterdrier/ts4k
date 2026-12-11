@@ -124,12 +124,14 @@ class BaseAdapter(ABC):
         dicts as returned by :meth:`read_message`).
         """
 
-    async def download_media(self, msg_id: str) -> dict:
+    async def download_media(self, msg_id: str, attachment_index: int = 0) -> dict:
         """Download the media file attached to a message.
 
         Only adapters with a media source need to override this — the
-        default raises, matching the management methods below. Returns
-        ``{"success": bool, "file_path": str | None, "message": str}``.
+        default raises, matching the management methods below. Email
+        adapters take *attachment_index* (position in the message's
+        ``attachments`` list); single-media sources may omit the parameter.
+        Returns ``{"success": bool, "file_path": str | None, "message": str}``.
         On success, *file_path* is wherever the adapter staged the
         downloaded file; the command layer relocates it into ts4k's own
         media store under ``~/.config/ts4k/media/``, so callers must not
@@ -179,14 +181,18 @@ class BaseAdapter(ABC):
         """Move a message to trash (recoverable)."""
         raise NotImplementedError(f"{type(self).__name__} does not support trash")
 
+    async def move_to_folder(self, msg_id: str, folder_name: str) -> dict:
+        """Move a message to a named folder."""
+        raise NotImplementedError(f"{type(self).__name__} does not support move")
+
     async def modify_thread(
         self, thread_id: str, action: str, label: str | None = None
     ) -> dict:
         """Apply a management *action* to every message in a thread.
 
         *action* is one of the manage actions: archive, unarchive, label,
-        unlabel, read, unread, trash.  Implementations must do this in a
-        single platform call, not a per-message loop.
+        unlabel, read, unread, trash.  Implementations must not issue one
+        request per message: use a thread-level call or request batching.
         """
         raise NotImplementedError(
             f"{type(self).__name__} does not support thread operations"

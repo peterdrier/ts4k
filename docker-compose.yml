@@ -1,0 +1,36 @@
+# ts4k MCP server. First run:
+#   mkdir -p config secrets
+#   python -c "import secrets; print(secrets.token_urlsafe(32))" > secrets/ts4k_mcp_token
+#   sudo chown -R 10001:10001 config secrets && chmod 0700 config && chmod 0400 secrets/*
+#   # copy credentials made with `ts4k auth` on a machine with a browser into ./config
+#   docker compose up -d --build
+# Clients: http://127.0.0.1:8000/mcp with "Authorization: Bearer <token>".
+services:
+  ts4k:
+    build: .
+    image: ts4k:local
+    command: ["--host", "0.0.0.0"]   # in-container bind; requires the token
+    environment:
+      TS4K_MCP_TOKEN_FILE: /run/secrets/ts4k_mcp_token
+      # Optional connectors — paths only, never the secret values:
+      # GITHUB_TOKEN_FILE: /run/secrets/github_token
+      # WHATSAPP_API_TOKEN_FILE: /run/secrets/whatsapp_api_token
+      # TZ: Europe/Amsterdam
+    secrets:
+      - ts4k_mcp_token
+    volumes:
+      - ./config:/config            # credentials, watermarks, cache (0700, uid 10001)
+    ports:
+      - "127.0.0.1:8000:8000"       # host loopback only; front with a TLS proxy to expose
+    user: "10001:10001"
+    read_only: true
+    tmpfs:
+      - /tmp:size=64m,mode=1777
+    cap_drop: [ALL]
+    security_opt:
+      - no-new-privileges:true
+    restart: unless-stopped
+
+secrets:
+  ts4k_mcp_token:
+    file: ./secrets/ts4k_mcp_token

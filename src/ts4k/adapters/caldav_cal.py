@@ -19,6 +19,7 @@ from zoneinfo import ZoneInfo
 from ts4k.adapters.base import BaseAdapter
 from ts4k.auth.caldav import load_credentials
 from ts4k.core.levels import AccessLevel, check_level, parse_level
+from ts4k.core.normalize import utc_date
 
 logger = logging.getLogger(__name__)
 
@@ -42,6 +43,12 @@ def _attendees_of(comp: Any) -> list:
     if raw is None:
         return []
     return list(raw) if isinstance(raw, list) else [raw]
+
+
+def _stamp(prop: Any) -> str:
+    """UTC string for CREATED / LAST-MODIFIED; ``""`` when absent or junk."""
+    dt = getattr(prop, "dt", None)
+    return utc_date(dt.isoformat()) if isinstance(dt, date) else ""
 
 
 @dataclass
@@ -152,7 +159,12 @@ class CaldavAdapter(BaseAdapter):
         results = await asyncio.to_thread(
             lambda: cal.search(start=start, end=end, event=True, expand=True)
         )
-        events = [self._normalize_component(r.icalendar_component) for r in results]
+        events = []
+        for r in results:
+            try:
+                events.append(self._parse(r))
+            except ValueError as exc:
+                logger.warning("[%s] skipping event: %s", self._prefix, exc)
         events.sort(key=lambda e: e.get("start", ""))
         return events[:count]
 
@@ -238,10 +250,25 @@ class CaldavAdapter(BaseAdapter):
             "location": str(location_prop) if location_prop else "",
             "organizer": organizer,
             "attendees_summary": f"{len(attendees)} people" if attendees else "",
+            # Addresses for zero-API context; stripped before any output.
+            "_attendees": [
+                _strip_mailto(a) for a in attendees
+                if str(a.params.get("CUTYPE", "")).upper() not in ("ROOM", "RESOURCE")
+            ],
             "status": str(status_prop).lower() if status_prop else "confirmed",
             "your_status": your_status,
             "recurring_event_id": recurring_event_id,
         }
+
+    def _parse(self, resource: Any) -> dict:
+        """Normalize one server object, raising ``ValueError`` if unusable."""
+        try:
+            comp = resource.icalendar_component
+            if not str(comp.get("UID", "")):
+                raise ValueError("event has no UID")
+            return self._normalize_component(comp)
+        except (AttributeError, TypeError, KeyError, OverflowError) as exc:
+            raise ValueError(f"malformed event: {exc}") from exc
 
     def _tzinfo(self) -> ZoneInfo | timezone:
         try:
@@ -278,15 +305,16 @@ class CaldavAdapter(BaseAdapter):
         raw = self._strip_prefix(event_id)
         uid = raw.split("::")[0]
         obj = await self._fetch_by_uid(uid)
+        base = self._parse(obj)
         comp = obj.icalendar_component
-        base = self._normalize_component(comp)
 
         attendees_full = []
         for a in _attendees_of(comp):
             email = _strip_mailto(a)
-            partstat = str(a.params.get("PARTSTAT", "NEEDS-ACTION")).upper()
+            params = getattr(a, "params", {})
+            partstat = str(params.get("PARTSTAT", "NEEDS-ACTION")).upper()
             attendees_full.append({
-                "name": str(a.params.get("CN", email)),
+                "name": str(params.get("CN", email)),
                 "email": email,
                 "status": _PARTSTAT_MAP.get(partstat, partstat.lower()),
             })
@@ -304,10 +332,8 @@ class CaldavAdapter(BaseAdapter):
         base["recurrence"] = rrule
         base["recurrence_summary"] = rrule_to_human(rrule) if rrule else ""
 
-        created = comp.get("CREATED")
-        base["created"] = created.dt.isoformat() if created is not None else ""
-        updated = comp.get("LAST-MODIFIED")
-        base["updated"] = updated.dt.isoformat() if updated is not None else ""
+        base["created"] = _stamp(comp.get("CREATED"))
+        base["updated"] = _stamp(comp.get("LAST-MODIFIED"))
         return base
 
     async def list_calendars(self) -> list[dict]:

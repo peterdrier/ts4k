@@ -1,6 +1,6 @@
 # ts4k — Token Saver 4000
 
-Unified messaging gateway that gives LLM agents token-efficient access to messages across Gmail, O365, and WhatsApp. Normalizes, deduplicates, filters, and formats messages for LLM context windows.
+Unified messaging gateway that gives LLM agents token-efficient access to messages across Gmail, O365, WhatsApp, GitHub, HTTP feeds, and Google/O365/CalDAV calendars. Normalizes, deduplicates, filters, and formats messages for LLM context windows.
 
 Raw HTML email: ~8,000 tokens. After ts4k: ~400 tokens. **20x reduction.**
 
@@ -68,12 +68,26 @@ The key (e.g. `life`, `work`) in `whatsnew` names a watermark — ts4k remembers
 
 ```bash
 ts4k whatsnew life               # New messages since last check (keyed watermark)
-ts4k updates --since 2d          # Messages from last 2 days (stateless)
-ts4k updates --source g          # Only this source (e.g. your Gmail account "g")
+ts4k list --since 2d             # Messages from last 2 days (stateless)
+ts4k list --source g             # Only this source (e.g. your Gmail account "g")
 ts4k get g:19abc123              # Read message by native ID
 ts4k list -q "budget" -n 10     # Search messages
+ts4k get 3 --media 0 --extract   # Save attachment 0, print its path and text (local; .pdf needs pypdf)
 ts4k overview                    # Hierarchical cache summary
 ```
+
+### Offline cache
+
+Gmail and O365 messages are cached in SQLite with full-text (FTS5) search.
+
+```bash
+ts4k list -q "budget report" --offline   # Search the cache; no API calls (CLI only)
+ts4k cache stats
+ts4k cache prune --max-age-days 365      # Drop old messages
+ts4k cache prune --max-bytes 50000000    # Keep the newest ~50 MB of text
+```
+
+`overview` reads the cache only.
 
 ### Calendar
 
@@ -86,7 +100,9 @@ ts4k cal tomorrow                # Tomorrow's events
 ts4k cal week                    # This week (Mon-Sun)
 ts4k cal next 5                  # Next 5 events
 ts4k cal range --from 2026-04-01 --to 2026-04-07
-ts4k cal event 3                 # Full detail for ref #3
+ts4k cal event 3                 # Full detail + per-attendee context (--no-context to skip)
+ts4k cal week --context          # Add one line per attendee: unread, last thread
+ts4k contacts context alice      # Cross-platform dossier for one person
 ```
 
 ### Apple / iCloud Calendar (CalDAV)
@@ -155,6 +171,7 @@ ts4k manage read g:abc,g:def             # Mark as read
 ts4k manage trash g:abc                   # Move to trash (recoverable)
 ts4k manage list-labels g:any             # List available labels
 ts4k manage archive g:abc --dry-run       # Preview without acting
+ts4k manage archive 3 --thread            # Whole thread (Gmail and O365)
 ```
 
 ### Creating drafts
@@ -204,10 +221,27 @@ For Claude Code and other MCP-compatible agents:
 
 ```bash
 ts4k-mcp                              # stdio (default, for Claude Code)
-ts4k-mcp --transport http --port 9000  # HTTP for other clients
+ts4k-mcp --transport http --port 9000  # HTTP on 127.0.0.1
+ts4k-mcp --context agent-morning       # Own watermarks and stats
 ```
 
-13 MCP tools: `updates`, `whatsnew`, `get`, `thread`, `list`, `overview`, `status`, `admin`, `manage`, `draft`, `cal`, `cal_create`, `cal_manage`.
+HTTP binds loopback unless `--host` says otherwise. Any other host requires a
+Bearer token (`TS4K_MCP_TOKEN`, `TS4K_MCP_TOKEN_FILE` or `--token-file`,
+16+ chars) or the server refuses to start. `GET /healthz` is unauthenticated.
+
+A new `--context` starts each `whatsnew` key from the global position.
+
+12 MCP tools: `whatsnew`, `get`, `thread`, `list`, `overview`, `status`, `admin`, `manage`, `draft`, `cal`, `cal_create`, `cal_manage`.
+
+### Docker
+
+Non-root, read-only filesystem, secrets mounted as files (`TS4K_MCP_TOKEN_FILE`,
+`GITHUB_TOKEN_FILE`, `WHATSAPP_API_TOKEN_FILE`), published on host loopback.
+First-run steps: [docs/deploy-plan.md](docs/deploy-plan.md).
+
+```bash
+docker compose up -d --build
+```
 
 ## Architecture
 
@@ -231,6 +265,17 @@ ts4k (normalize → filter → format)
 
 Platform failures are isolated — if one adapter is down, the others still return results.
 
+```
+src/ts4k/
+  cli/        # parser.py (argparse + main), one module per command group
+  commands/   # command logic shared by CLI and MCP; registry.py lists providers
+  adapters/   # one per provider
+  core/       # normalize, filter, format, levels, tz, input safety
+  state/      # JSON state, SQLite cache, locking
+  offline.py  # cache-only search, overview, prune
+  server.py   # MCP server
+```
+
 ## Design Principles
 
 - **Metadata first, content on demand** — default to minimum useful response
@@ -250,7 +295,8 @@ All state lives in `~/.config/ts4k/` (override with `TS4K_CONFIG_DIR`):
   contacts.json             # Cross-platform identity map
   filters.json              # Skip lists
   stats.json                # Usage counters
-  cache/                    # Local message cache
+  contexts/{name}/          # Per --context watermarks and stats
+  cache/cache.db            # SQLite message cache
   google/{email}/token.json # Gmail OAuth tokens
   microsoft/{id}/token_cache.json  # O365 MSAL tokens
 ```

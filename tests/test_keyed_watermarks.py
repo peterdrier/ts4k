@@ -77,3 +77,53 @@ class TestCorruptFile:
         assert kwm.get_all("life") == {}
         kwm.update("life", {"g": "2026-03-01T00:00:00Z"})
         assert kwm.get("life", "g") == "2026-03-01T00:00:00Z"
+
+
+# ---------------------------------------------------------------------------
+# MCP --context seeding
+# ---------------------------------------------------------------------------
+
+
+def test_context_starts_from_global_watermarks_once(ts4k_config):
+    from ts4k.server import _apply_context
+    from ts4k.state import keyed_watermarks
+
+    keyed_watermarks.update("life", {"g": "2026-03-01T00:00:00Z"})
+    _apply_context("agent")
+
+    assert keyed_watermarks.get_all("life") == {"g": "2026-03-01T00:00:00Z"}
+    keyed_watermarks.update("life", {"g": "2026-03-05T00:00:00Z"})
+
+    context = ts4k_config / "contexts" / "agent" / "watermarks" / "life.json"
+    assert context.is_file()
+    glob = ts4k_config / "watermarks" / "life.json"
+    assert "2026-03-01" in glob.read_text(encoding="utf-8")
+
+    glob.write_text('{"g": "2026-04-01T00:00:00Z"}', encoding="utf-8")
+    assert keyed_watermarks.get("life", "g") == "2026-03-05T00:00:00Z"
+
+
+def test_context_update_before_any_read_keeps_other_sources(ts4k_config):
+    from ts4k.server import _apply_context
+    from ts4k.state import keyed_watermarks
+
+    keyed_watermarks.update("life", {"g": "2026-03-01T00:00:00Z"})
+    _apply_context("agent")
+    keyed_watermarks.update("life", {"o": "2026-03-02T00:00:00Z"})
+
+    assert keyed_watermarks.get_all("life") == {
+        "g": "2026-03-01T00:00:00Z", "o": "2026-03-02T00:00:00Z",
+    }
+
+
+def test_context_key_with_no_global_file_is_not_seeded_later(ts4k_config):
+    from ts4k.server import _apply_context
+    from ts4k.state import keyed_watermarks
+
+    _apply_context("agent")
+    assert keyed_watermarks.get_all("new") == {}
+
+    glob = ts4k_config / "watermarks" / "new.json"
+    glob.parent.mkdir(parents=True, exist_ok=True)
+    glob.write_text('{"g": "2026-04-01T00:00:00Z"}', encoding="utf-8")
+    assert keyed_watermarks.get_all("new") == {}

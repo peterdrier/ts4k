@@ -1,5 +1,7 @@
 """Tests for ts4k.state.cache."""
 
+import sys
+
 import pytest
 
 # Point cache at a temp directory before importing the module.
@@ -328,17 +330,17 @@ class TestCacheBatch:
         assert has("g:b")
 
     def test_writes_index_once(self, monkeypatch):
-        """Batch should call _save_index exactly once on exit."""
+        """Batch should write headers exactly once (one transaction) on exit."""
         import ts4k.state.cache as mod
         call_count = 0
-        original = mod._save_index
+        original = mod._write_headers
 
         def counting_save(data):
             nonlocal call_count
             call_count += 1
             original(data)
 
-        monkeypatch.setattr(mod, "_save_index", counting_save)
+        monkeypatch.setattr(mod, "_write_headers", counting_save)
 
         with CacheBatch() as cb:
             cb.store_header("g:a", _gmail_msg("a"), provider=GMAIL)
@@ -361,14 +363,14 @@ class TestCacheBatch:
     def test_explicit_flush(self, monkeypatch):
         import ts4k.state.cache as mod
         call_count = 0
-        original = mod._save_index
+        original = mod._write_headers
 
         def counting_save(data):
             nonlocal call_count
             call_count += 1
             original(data)
 
-        monkeypatch.setattr(mod, "_save_index", counting_save)
+        monkeypatch.setattr(mod, "_write_headers", counting_save)
 
         with CacheBatch() as cb:
             cb.store_header("g:a", _gmail_msg("a"), provider=GMAIL)
@@ -406,16 +408,36 @@ class TestCacheBatch:
         """An empty batch should not write to disk."""
         import ts4k.state.cache as mod
         call_count = 0
-        original = mod._save_index
+        original = mod._write_headers
 
         def counting_save(data):
             nonlocal call_count
             call_count += 1
             original(data)
 
-        monkeypatch.setattr(mod, "_save_index", counting_save)
+        monkeypatch.setattr(mod, "_write_headers", counting_save)
 
         with CacheBatch():
             pass
 
         assert call_count == 0
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="POSIX permission bits")
+def test_cache_db_is_owner_only(tmp_path):
+    import ts4k.state.cache as mod
+
+    header = {"from": "a@x", "subject": "s", "date": "2026-01-01T00:00:00Z", "source": "g"}
+    store_header("g:1", header, provider="gmail")
+    db = tmp_path / "cache" / "cache.db"
+    files = [p for p in (tmp_path / "cache").iterdir() if p.name.startswith("cache.db")]
+    assert db in files
+    assert {p.stat().st_mode & 0o777 for p in files} == {0o600}
+    assert (tmp_path / "cache").stat().st_mode & 0o777 == 0o700
+
+    # A DB created before this fix is tightened on the next start.
+    mod.close()
+    db.chmod(0o644)
+    mod._initialized.clear()
+    store_header("g:2", header, provider="gmail")
+    assert db.stat().st_mode & 0o777 == 0o600

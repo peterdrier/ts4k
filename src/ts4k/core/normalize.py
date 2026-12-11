@@ -13,7 +13,7 @@ from datetime import datetime, timezone
 from email.utils import parsedate_to_datetime
 
 import html2text
-from bs4 import BeautifulSoup, NavigableString
+from bs4 import BeautifulSoup, CData, NavigableString
 
 
 # ---------------------------------------------------------------------------
@@ -49,6 +49,9 @@ def normalize(html: str, mode: str = "compact") -> str:
 
         # Remove tracking pixels and 1x1 images
         _remove_tracking_pixels(soup)
+
+        # Keep what inline attachments say they show
+        _describe_inline_images(soup)
 
         # Remove style and script elements entirely
         for tag in soup.find_all(["style", "script", "head"]):
@@ -117,10 +120,12 @@ def normalize_headers(raw_headers: dict) -> dict:
 # HTML detection
 # ---------------------------------------------------------------------------
 
+# The tag name must end at whitespace, "/" or ">": without that, the address
+# in "Peter <peter@example.com>" reads as a <p> tag.
 _HTML_TAG_PATTERN = re.compile(
-    r"<(?:html|head|body|div|span|p|br|table|tr|td|th|a\s|img\s|"
-    r"h[1-6]|ul|ol|li|strong|em|b|i|style|script|meta|link|footer|header|"
-    r"blockquote|center|font|!DOCTYPE|!--)[^>]*>",
+    r"<(?:(?:html|head|body|div|span|p|br|table|tr|td|th|a|img|h[1-6]|ul|ol|li|"
+    r"strong|em|b|i|style|script|meta|link|footer|header|blockquote|center|font)"
+    r"(?=[\s/>])|!DOCTYPE|!--)[^>]*>",
     re.IGNORECASE,
 )
 
@@ -186,6 +191,25 @@ def _remove_tracking_pixels(soup: BeautifulSoup) -> None:
             img.decompose()
 
 
+# Alt text mail clients generate themselves — says nothing about the picture.
+_GENERIC_ALT = re.compile(
+    r"(?:image|img|picture|photo|logo|banner|spacer|attachment)?[\s_-]*\d*"
+    r"|.*\.(?:png|jpe?g|gif|bmp|webp|svg)",
+    re.IGNORECASE,
+)
+
+
+def _describe_inline_images(soup: BeautifulSoup) -> None:
+    """Replace attached (``cid:``) images that have real alt text with a marker.
+
+    Remote images stay dropped: their alt text is mostly marketing noise.
+    """
+    for img in soup.find_all("img", src=re.compile(r"^cid:", re.IGNORECASE)):
+        alt = " ".join(str(img.get("alt", "")).split())
+        if alt and not _GENERIC_ALT.fullmatch(alt):
+            img.replace_with(f"[image: {alt}]")
+
+
 _STYLE_ZERO_SIZE = re.compile(r"(width|height)\s*:\s*0", re.IGNORECASE)
 
 _STYLE_HIDDEN_PATTERN = re.compile(
@@ -222,20 +246,12 @@ def _remove_hidden_elements(soup: BeautifulSoup) -> None:
         el.decompose()
 
 
-_UNSUB_PATTERNS_HTML = re.compile(
-    r"unsubscribe|opt[\s-]?out|email\s+preferences|manage\s+(?:your\s+)?subscriptions?"
-    r"|update\s+(?:your\s+)?preferences|notification\s+settings"
-    r"|mailing\s+list|no\s+longer\s+wish\s+to\s+receive"
-    r"|stop\s+receiving\s+these\s+emails",
-    re.IGNORECASE,
-)
-
 def _remove_unsubscribe_blocks_html(soup: BeautifulSoup) -> None:
-    """Remove unsubscribe / email preference sections from HTML before text conversion.
+    """Remove unsubscribe links (and their footer-only parents) before conversion.
 
-    These are typically in footer divs, tables, or paragraphs at the end.
+    Footer sentences are handled by :func:`_strip_unsubscribe_text`; removing
+    whole containers here would take real content sharing them.
     """
-    # Remove links that are unsubscribe links.
     # Collect first, then decompose, to avoid mutating the tree during iteration.
     unsub_links = []
     for a in soup.find_all("a"):
@@ -252,50 +268,34 @@ def _remove_unsubscribe_blocks_html(soup: BeautifulSoup) -> None:
         if a.attrs is None:
             continue
         parent = a.parent
-        if parent and parent.name in ("p", "div", "td", "span", "li", "center"):
-            parent_text = parent.get_text(strip=True)
-            if len(parent_text) < 500:
-                parent.decompose()
-                continue
         a.decompose()
+        if parent and parent.name in ("p", "div", "td", "span", "li", "center"):
+            rest = parent.get_text(" ", strip=True)
+            # Short and number-free ("Questions? |") or itself footer wording.
+            if (len(rest) < 80 and not any(c.isdigit() for c in rest)) or (
+                len(rest) < 500 and _FOOTER_PATTERN.search(rest)
+            ):
+                parent.decompose()
 
-    # Remove footer-like elements containing unsubscribe language.
-    # Collect first, then decompose.
-    unsub_elements = []
-    for el in soup.find_all(["div", "p", "table", "tr", "td", "center", "footer"]):
-        el_text = el.get_text(strip=True)
-        # ⚡ Bolt Optimization: Check length constraint *before* executing the regex.
-        # For large outer container elements (like root <table>), this skips the regex entirely.
-        if len(el_text) < 1000 and _UNSUB_PATTERNS_HTML.search(el_text):
-            unsub_elements.append(el)
 
-    for el in unsub_elements:
-        # Guard: element may already have been decomposed as a child of a prior element
-        if el.parent is not None:
-            el.decompose()
+# Wider colspans are broken or hostile markup: honouring them only emits pipes.
+_MAX_COLSPAN = 20
 
 
 def _cell_colspan(cell) -> int:
     """Return a cell's colspan as an int, defaulting to 1 on malformed HTML."""
-    val = cell.get("colspan", 1)
-    if isinstance(val, int):
-        return val
-
-    val_str = str(val).strip()
-    if val_str.isdecimal():
-        return int(val_str)
+    val = str(cell.get("colspan", 1)).strip()
+    if val.isdecimal():
+        span = int(val[:4])
+        return span if span <= _MAX_COLSPAN else 1
     return 1
 
 
 def _cell_rowspan(cell) -> int:
     """Return a cell's rowspan as an int, defaulting to 1 on malformed HTML."""
-    val = cell.get("rowspan", 1)
-    if isinstance(val, int):
-        return val
-
-    val_str = str(val).strip()
-    if val_str.isdecimal():
-        return int(val_str)
+    val = str(cell.get("rowspan", 1)).strip()
+    if val.isdecimal():
+        return min(int(val[:4]), 1000)
     return 1
 
 
@@ -327,6 +327,89 @@ def _find_own_elements(parent, tag_names: set[str]) -> list:
         if name != "table":
             stack.extend(reversed(list(element.children)))
     return results
+
+
+_BLOCK_TAGS = frozenset(
+    {"br", "p", "div", "li", "ul", "ol", "blockquote",
+     "h1", "h2", "h3", "h4", "h5", "h6"}
+)
+
+
+def _cell_lines(cell) -> list[str]:
+    """Text of one table cell, one entry per visual line.
+
+    Inline tags join without added spaces, block tags break lines, and links
+    keep their target.  Nested rows/cells (unclosed ``<td>``) are skipped —
+    they are collected as cells of their own.
+    """
+    parts: list[str] = []
+    # Iterative walk; ("end", ...) entries close a block or a link.
+    stack: list = [("node", child) for child in reversed(cell.contents)]
+    while stack:
+        kind, item = stack.pop()
+        if kind == "end":
+            name, start = item
+            if name == "a":
+                href, start = start
+                label = "".join(parts[start:]).strip()
+                if label:
+                    parts[start:] = [_format_link(label, href)]
+            else:
+                parts.append("\n")
+            continue
+        name = getattr(item, "name", None)
+        if name is None:
+            if type(item) in (NavigableString, CData):
+                parts.append(_SOURCE_WS.sub(" ", item))
+            continue
+        if name in ("tr", "td", "th"):
+            continue
+        if name in _BLOCK_TAGS:
+            parts.append("\n")
+            stack.append(("end", (name, None)))
+        elif name == "a":
+            href = item.get("href", "")
+            if href and not href.startswith(("#", "javascript:")):
+                stack.append(("end", ("a", (href, len(parts)))))
+        stack.extend(("node", child) for child in reversed(item.contents))
+    lines = (" ".join(line.split()) for line in "".join(parts).split("\n"))
+    return [line for line in lines if line]
+
+
+def _pipe_rows(rows, min_cols: int) -> list[str]:
+    """Render rows as ``a | b`` lines, keeping rowspan/colspan columns aligned."""
+    lines: list[str] = []
+    carried: dict[int, int] = {}  # column -> rows it is still covered for
+    for row in rows:
+        values: list[str] = []
+        spans: dict[int, int] = {}
+        for cell in _find_own_elements(row, {"th", "td"}):
+            while len(values) in carried:
+                values.append("")
+            col = len(values)
+            width = max(_cell_colspan(cell), 1)
+            height = _cell_rowspan(cell) or len(rows)
+            if height > 1:
+                spans.update((c, height - 1) for c in range(col, col + width))
+            values.append(" ".join(_cell_lines(cell)))
+            values.extend([""] * (width - 1))
+        carried = {c: n - 1 for c, n in carried.items() if n > 1} | spans
+        while values and not values[-1]:
+            values.pop()
+        if values:
+            values.extend([""] * (min_cols - len(values)))  # pad short rows
+            lines.append(" | ".join(values))
+    return lines
+
+
+def _replace_with_lines(soup: BeautifulSoup, table, lines: list[str]) -> None:
+    """Swap *table* for a block whose line breaks survive html2text."""
+    block = soup.new_tag("div")
+    for i, line in enumerate(lines):
+        if i:
+            block.append(soup.new_tag("br"))
+        block.append(NavigableString(line))
+    table.replace_with(block)
 
 
 def _convert_tables(soup: BeautifulSoup, mode: str = "compact") -> None:
@@ -395,21 +478,16 @@ def _convert_tables(soup: BeautifulSoup, mode: str = "compact") -> None:
                         t.unwrap()
                 table.unwrap()
                 continue
-            # Re-extract cell text with a newline-preserving separator
-            # instead of reusing table_data (which used get_text(strip=True)
-            # — fine for plain single-node cells, but it collapses a cell
-            # containing a just-converted nested table's multi-line pipe
-            # text into one undelimited line). Single-node cells are
-            # unaffected since the separator only matters when a cell has
-            # more than one text descendant.
+            # Cells keep their own lines (a just-converted nested table
+            # must not collapse); cells of one row share a line.
             lines = []
             for row in rows:
-                cells = _find_own_elements(row, {"th", "td"})
-                cell_texts = [c.get_text("\n", strip=True) for c in cells]
-                if any(cell_texts):
-                    lines.append(" ".join(cell_texts))
-            text_content = "\n".join(lines)
-            table.replace_with(text_content)
+                cells = [_cell_lines(c) for c in _find_own_elements(row, {"th", "td"})]
+                if all(len(c) <= 1 for c in cells):
+                    lines.append(" ".join(c[0] for c in cells if c))
+                else:
+                    lines.extend(line for c in cells for line in c)
+            _replace_with_lines(soup, table, [line for line in lines if line])
             continue
 
         if mode == "readable":
@@ -565,16 +643,7 @@ def _convert_tables(soup: BeautifulSoup, mode: str = "compact") -> None:
             table.unwrap()
             continue
 
-        # Build pipe-delimited output
-        lines = []
-        for row_data in table_data:
-            # Pad short rows
-            padded = row_data + [""] * (max_cols - len(row_data))
-            line = " | ".join(padded)
-            lines.append(line)
-
-        pipe_text = "\n".join(lines)
-        table.replace_with(pipe_text)
+        _replace_with_lines(soup, table, _pipe_rows(rows, max_cols))
 
 
 # ---------------------------------------------------------------------------
@@ -607,40 +676,7 @@ def _html_to_text(html: str, mode: str = "compact") -> str:
     # Post-process html2text output: convert markdown links to compact format
     # [text](url) -> text (url) — but only if text != url
     def _simplify_link(m: re.Match) -> str:
-        link_text = m.group(1).strip()
-        url = m.group(2).strip()
-        # html2text's protect_links wraps targets in angle brackets —
-        # strip them so equality checks against the visible text work
-        if url.startswith("<") and url.endswith(">"):
-            url = url[1:-1]
-
-        # Readable mode may wrap link text in emphasis markup (e.g.
-        # "**https://example.com**"), which defeats a plain equality check
-        # against the href. Compare the raw text first, then a copy with
-        # only BALANCED emphasis wrappers removed — an address that
-        # legitimately starts with "_" must not lose it. Keep returning
-        # link_text so the emphasized display form survives.
-        wrap = re.fullmatch(r"(\*{1,3}|_{1,3})(.+)\1", link_text, re.DOTALL)
-        texts = (link_text, wrap.group(2)) if wrap else (link_text,)
-
-        # Skip if link text IS the URL (html2text sometimes does this)
-        if any(t == url or t == url.rstrip("/") for t in texts):
-            return link_text
-
-        # Skip mailto: links where the text is the email address
-        if url.startswith("mailto:") and url[7:] in texts:
-            return link_text
-
-        # Skip tracking/click-through URLs
-        # ⚡ Bolt Optimization: using tuple instead of list for slightly faster allocation
-        tracking_indicators = (
-            "click.", "track.", "trk.", "redirect.", "go.", "link.",
-            "mailchi.mp", "list-manage", "sendgrid", "mailgun",
-        )
-        if any(ind in url.lower() for ind in tracking_indicators):
-            return link_text
-
-        return f"{link_text} ({url})"
+        return _format_link(m.group(1).strip(), m.group(2).strip())
 
     # ⚡ Bolt Optimization: Use module-level pre-compiled regex objects for ~20% speedup
     text = _MD_LINK_PATTERN.sub(_simplify_link, text)
@@ -650,34 +686,138 @@ def _html_to_text(html: str, mode: str = "compact") -> str:
     # ⚡ Bolt Optimization: Use module-level combined OR pre-compiled regex for ~25% speedup
     text = _MAILTO_CLEANUP_PATTERN.sub("", text)
 
+    if not readable and "\\" in text:
+        text = _MD_ESCAPE_PATTERN.sub(lambda m: m.group(1) + (m.group(2) or ""), text)
+
     return text
 
+
+def _format_link(link_text: str, url: str) -> str:
+    """Render a link as ``text (url)``, or just the text when the URL adds nothing."""
+    # html2text's protect_links wraps targets in angle brackets —
+    # strip them so equality checks against the visible text work
+    if url.startswith("<") and url.endswith(">"):
+        url = url[1:-1]
+
+    # Readable mode may wrap link text in emphasis markup (e.g.
+    # "**https://example.com**"), which defeats a plain equality check
+    # against the href. Compare the raw text first, then a copy with
+    # only BALANCED emphasis wrappers removed — an address that
+    # legitimately starts with "_" must not lose it. Keep returning
+    # link_text so the emphasized display form survives.
+    wrap = re.fullmatch(r"(\*{1,3}|_{1,3})(.+)\1", link_text, re.DOTALL)
+    texts = (link_text, wrap.group(2)) if wrap else (link_text,)
+
+    # Skip if link text IS the URL (html2text sometimes does this)
+    if any(t == url or t == url.rstrip("/") for t in texts):
+        return link_text
+
+    # Skip mailto: links where the text is the email address
+    if url.startswith("mailto:") and url[7:] in texts:
+        return link_text
+
+    # Skip tracking/click-through URLs
+    # ⚡ Bolt Optimization: using tuple instead of list for slightly faster allocation
+    tracking_indicators = (
+        "click.", "track.", "trk.", "redirect.", "go.", "link.",
+        "mailchi.mp", "list-manage", "sendgrid", "mailgun",
+    )
+    if any(ind in url.lower() for ind in tracking_indicators):
+        return link_text
+
+    return f"{link_text} ({url})"
+
+
 # ⚡ Bolt Optimization: Pre-compiled regex patterns for _html_to_text
-_MD_LINK_PATTERN = re.compile(r"\[([^\]]+)\]\(([^)]+)\)")
+# Link text may hold one bracket pair, e.g. a linked "[image: ...]" marker.
+_MD_LINK_PATTERN = re.compile(r"\[((?:[^\[\]]|\[[^\[\]]*\])+)\]\(([^)]+)\)")
 _MAILTO_CLEANUP_PATTERN = re.compile(r"\s*\(<mailto:[^)]+>\)|<mailto:[^>]+>")
+# html2text escapes line-leading list syntax ("1\.", "\-"); compact mode is not markdown.
+_MD_ESCAPE_PATTERN = re.compile(r"(?m)^((?:> )*[ \t]*)(?:(\d+)\\(?=\.)|\\(?=[+-]))")
+_SOURCE_WS = re.compile(r"[ \t\r\n\f]+")
 
 # ---------------------------------------------------------------------------
 # Text-level cleanup
 # ---------------------------------------------------------------------------
 
-# ⚡ Bolt Optimization: Combined reply header patterns into a single pre-compiled regex
-# using the OR (|) operator to significantly improve matching performance (avoiding loops).
 # ⚡ Bolt Optimization: pre-compiled emphasis stripper with a cheap `in`
 # fast-path at the call sites — most lines carry no *_ markers at all.
 _EMPHASIS_PATTERN = re.compile(r"[*_]{1,3}")
 
-_REPLY_HEADER_PATTERN = re.compile(
-    r"^(?:On\s+(?:Mon|Tue|Wed|Thu|Fri|Sat|Sun).*\bwrote:\s*|"
-    r"On\s+\d.*\bwrote:\s*|"
-    r"On\s+(?:Jan|Feb|Mar|Apr|May|Jun|Jul|Aug|Sep|Oct|Nov|Dec)\b.*\bwrote:\s*|"
-    r"-{2,}\s*(?:Original|Forwarded)\s+[Mm]essage\s*-{2,}\s*|"
-    # \s* (not a bare \n) between fields tolerates the blank lines readable
-    # mode's paragraph spacing inserts when Outlook renders each field as
-    # its own <p> — otherwise the header goes undetected and the unquoted
-    # prior message leaks into the readable body.
-    r"From:\s+.+\n\s*Sent:\s+.+\n\s*To:\s+.+\n\s*Subject:\s+.+)$",
+# "<someone> wrote:" lines that introduce a quoted copy of an earlier message.
+_ATTRIBUTION_PATTERN = re.compile(
+    r"^(?:"
+    # English; long attributions wrap, so "wrote:" may be up to two lines down.
+    r"On\s+(?:Mon|Tue|Wed|Thu|Fri|Sat|Sun|Jan|Feb|Mar|Apr|May|Jun|Jul|Aug|Sep|Oct|Nov|Dec|\d)"
+    r"[^\n]*?(?:\n(?!>)[^\n]*?){0,2}?\bwrote:"
+    r"|Am\s[^\n]{0,200}?\bschrieb\b[^\n]{0,200}:"
+    r"|Le\s[^\n]{0,200}?\ba\s+écrit\s*:"
+    r"|El\s[^\n]{0,200}?\bescribió\s*:"
+    r"|(?=[^\n]*(?:\d{4}|@))[^\n]{0,200}[写寫]道\s*[:：]"
+    r"|\d{4}年\d{1,2}月\d{1,2}日[^\n]{0,200}<[^<>\s]+@[^<>\s]+>\s*[:：]"
+    r")[ \t]*$",
     re.MULTILINE | re.IGNORECASE,
 )
+
+# Explicit "here comes another message" separators.
+_MARKER_PATTERN = re.compile(
+    r"^(?:-{2,}\s*(?:Original|Forwarded)\s+(?:[Mm]essage|[Aa]ppointment)\s*-{2,}"
+    r"|Begin forwarded message\s*:)[ \t]*$",
+    re.MULTILINE | re.IGNORECASE,
+)
+
+# Outlook / Exchange header blocks, by label language.
+_HEADER_LABELS = {
+    "from": ("From", "Von", "De", "发件人", "寄件者", "差出人"),
+    "sent": ("Sent", "Gesendet", "Envoyé", "Enviado", "发送时间", "寄件日期", "送信日時"),
+    "date": ("Date", "Datum", "Fecha", "日期", "日付"),
+    "to": ("To", "An", "À", "Para", "收件人", "收件者", "宛先"),
+    "subject": ("Subject", "Betreff", "Objet", "Asunto", "主题", "主旨", "件名"),
+    "other": ("Cc", "CC", "Bcc", "Reply-To", "Importance", "Priority", "Attachments"),
+}
+_LABEL_KIND = {
+    label.lower(): kind for kind, labels in _HEADER_LABELS.items() for label in labels
+}
+_HEADER_LINE_PATTERN = re.compile(
+    r"^\s*(" + "|".join(sorted(map(re.escape, _LABEL_KIND), key=len, reverse=True))
+    + r")\s*[:：]",
+    re.IGNORECASE,
+)
+
+
+def _header_kind(line: str) -> str | None:
+    m = _HEADER_LINE_PATTERN.match(line)
+    return _LABEL_KIND[m.group(1).lower()] if m else None
+
+
+def _quote_boundaries(text: str) -> list[tuple[int, int, str]]:
+    """``(first_line, last_line, kind)`` of every quote introduction, in order."""
+    found = []
+    for pattern, kind in ((_ATTRIBUTION_PATTERN, "attribution"), (_MARKER_PATTERN, "marker")):
+        first = pos = 0
+        for m in pattern.finditer(text):
+            first += text.count("\n", pos, m.start())
+            pos = m.start()
+            found.append((first, first + m.group().rstrip().count("\n"), kind))
+
+    lines = text.split("\n")
+    for i, line in enumerate(lines):
+        if _header_kind(line) != "from":
+            continue
+        kinds: set[str] = set()
+        last = i
+        for j in range(i + 1, min(i + 16, len(lines))):
+            # Blank lines are readable mode's paragraph spacing between fields.
+            if not lines[j].strip():
+                continue
+            kind_j = _header_kind(lines[j])
+            if kind_j is None or kind_j == "from":
+                break
+            kinds.add(kind_j)
+            last = j
+        if "subject" in kinds and ("sent" in kinds or {"date", "to"} <= kinds):
+            found.append((i, last, "header"))
+    return sorted(found)
 
 
 def _strip_reply_chains(text: str) -> str:
@@ -685,26 +825,68 @@ def _strip_reply_chains(text: str) -> str:
 
     Handles:
     - Lines starting with "> " (standard quoting)
-    - "On {date} {person} wrote:" headers followed by quoted text
-    - "--- Original Message ---" blocks
-    - Outlook-style "From: ... Sent: ... To: ... Subject: ..." blocks
+    - "On {date} {person} wrote:" headers (and de/fr/es/zh/ja forms)
+    - "--- Original Message ---" / "Forwarded message" blocks
+    - Outlook-style "From: ... Sent: ... Subject: ..." blocks, localized too
+
+    A message that is *only* a forward keeps the forwarded content, and
+    answers written between or below quoted lines are kept.
     """
-    # First, remove "On ... wrote:" headers and everything after them that's
-    # quoted. Match against emphasis-stripped lines — readable mode renders
-    # these as "**On Mon ... wrote:**" or bolds the Outlook "From:/Sent:/
-    # To:/Subject:" labels, which the anchored header patterns don't match.
-    # Line boundaries are unchanged by stripping, so the match's line offset
-    # maps directly onto the original (unstripped) lines that get kept.
     orig_lines = text.split("\n")
-    stripped_text = "\n".join(
+
+    # A bare Apple Mail forward quotes the whole payload — unquote it.
+    first = next((line.strip() for line in orig_lines if line.strip()), "")
+    marker = _MARKER_PATTERN.match(first)
+    if marker and "forwarded" in first.lower():
+        orig_lines = [re.sub(r"^\s*> ?", "", line) for line in orig_lines]
+
+    # Match against emphasis-stripped lines — readable mode renders these as
+    # "**On Mon ... wrote:**" or bolds the Outlook labels, which the anchored
+    # patterns don't match. Line boundaries are unchanged by stripping.
+    # Readable mode also escapes a leading "---" marker as "\\---".
+    plain = [
         _EMPHASIS_PATTERN.sub("", line) if "*" in line or "_" in line else line
-        for line in orig_lines
+        for line in (x[1:] if x.startswith("\\-") else x for x in orig_lines)
+    ]
+
+    cut = len(orig_lines)
+    consumed: set[int] = set()  # introduction lines: neither content nor kept inline
+    dropped: set[int] = set()
+    # Index of the last line that is neither blank nor ">"-quoted.
+    last_unquoted = max(
+        (i for i, line in enumerate(plain) if line.strip()[:1] not in ("", ">")),
+        default=-1,
     )
-    match = _REPLY_HEADER_PATTERN.search(stripped_text)
-    if match:
-        # Truncate at the start line of the matched header.
-        start_line = stripped_text.count("\n", 0, match.start())
-        text = "\n".join(orig_lines[:start_line]).rstrip()
+    has_preamble = False
+    checked = 0
+    for start, end, kind in _quote_boundaries("\n".join(plain)):
+        while not has_preamble and checked < start:
+            has_preamble = (
+                checked not in consumed and plain[checked].strip()[:1] not in ("", ">")
+            )
+            checked += 1
+        consumed.update(range(start, end + 1))
+        i = end + 1
+        while i < len(plain) and not plain[i].strip():
+            i += 1
+        quoted = i < len(plain) and plain[i].lstrip().startswith(">")
+        if kind == "attribution":
+            if quoted and last_unquoted > i:
+                # Inline or bottom-posted answers follow the quote: drop only
+                # the introduction (quoted lines go below).
+                dropped.update(range(start, end + 1))
+                continue
+            if not has_preamble and not quoted:
+                continue
+        elif not has_preamble:
+            # Nothing above it: the forwarded block is the message.
+            continue
+        cut = start
+        break
+
+    text = "\n".join(
+        line for i, line in enumerate(orig_lines[:cut]) if i not in dropped
+    ).rstrip()
 
     # Remove any remaining "> " quoted lines
     lines = text.split("\n")
@@ -731,12 +913,38 @@ def _strip_reply_chains(text: str) -> str:
 # using the OR (|) operator to significantly improve matching performance (avoiding loops).
 _SIGNATURE_TRIGGER_PATTERN = re.compile(
     r"^(?:--\s*|---+\s*|_{3,}\s*|"  # Explicit delimiters
-    r"Sent from (?:my )?\w.*|Sent via\b.*|Get Outlook for\b.*|Sent from Mail for\b.*|"  # Mobile signatures
+    r"Sent from my \w.*|Sent from (?:Mail|Outlook|Yahoo|Proton|Samsung|AOL)\b.*|"
+    r"Sent via\b.*|Get Outlook for\b.*|"  # Mobile signatures
     r"(?:Best|Kind|Warm)\s+regards?\s*[,.]?\s*|"  # Closing phrases
     r"(?:Thanks|Thank you|Cheers|Regards|Sincerely|Yours truly)\s*[,.]?\s*|"
     r"(?:With appreciation|All the best|Talk soon)\s*[,.]?\s*)$",
     re.IGNORECASE,
 )
+
+# Signs that a line below a closing phrase is message content, not a signature:
+# a postscript, a question, an amount, or a time.
+_CONTENT_PATTERN = re.compile(
+    r"^P\.?\s?S\b|\?$|[€£$¥₩₪]\s?\d|\d\s?(?:€|EUR\b|GBP\b|USD\b|CHF\b)|\b\d{1,2}:\d{2}\b"
+    r"|\b\d{1,2}\s?[ap]m\b",
+    re.IGNORECASE,
+)
+
+
+def _is_signature_tail(lines: list[str]) -> bool:
+    """True when the lines after a signature trigger look like a signature."""
+    count = 0
+    for line in lines:
+        line = line.strip()
+        if not line:
+            continue
+        if _CONFIDENTIALITY_PATTERN.search(line):
+            break
+        count += 1
+        sentence = len(line.split()) >= 4 and line.endswith((".", "!", "。", "！"))
+        if count > 10 or sentence or _CONTENT_PATTERN.search(line):
+            return False
+    return True
+
 
 _CONFIDENTIALITY_PATTERN = re.compile(
     r"(?:this\s+(?:email|message|communication)\s+is\s+(?:intended|confidential)"
@@ -744,7 +952,7 @@ _CONFIDENTIALITY_PATTERN = re.compile(
     r"|privileged\s+and\s+confidential"
     r"|if\s+you\s+(?:are\s+not|have\s+received)\s+this\s+(?:email|message)\s+in\s+error"
     r"|please\s+notify\s+the\s+sender\s+immediately"
-    r"|unauthorized\s+(?:use|disclosure|review|distribution))",
+    r"|unauthorized\s+(?:use|disclosure|review|distribution)[^\n]*?\b(?:prohibited|forbidden))",
     re.IGNORECASE,
 )
 
@@ -764,8 +972,7 @@ def _strip_signatures(text: str) -> str:
 
     sig_start = None
     for i in range(cutoff_start, len(lines)):
-        line = lines[i]
-        stripped = line.strip()
+        stripped = lines[i].strip()
 
         # Check explicit signature triggers against the raw line first.
         # Only fall back to stripping markdown emphasis wrappers — readable
@@ -773,26 +980,23 @@ def _strip_signatures(text: str) -> str:
         # match the anchored trigger patterns — if the raw line doesn't
         # already match. Stripping a plain "___" delimiter line down to
         # nothing must not be treated as a match.
-        if _SIGNATURE_TRIGGER_PATTERN.match(stripped):
+        trigger = bool(_SIGNATURE_TRIGGER_PATTERN.match(stripped))
+        if not trigger and ("*" in stripped or "_" in stripped):
+            # Remove short emphasis-marker runs anywhere in the line —
+            # "**Thanks**," keeps its trailing markers before the comma.
+            bare = _EMPHASIS_PATTERN.sub("", stripped)
+            trigger = bool(bare and _SIGNATURE_TRIGGER_PATTERN.match(bare))
+        # "-- " is the standard delimiter; everything else also needs what
+        # follows to look like a signature.
+        if trigger and (stripped == "--" or _is_signature_tail(lines[i + 1:])):
             sig_start = i
-            break
-        # Remove short emphasis-marker runs anywhere in the line (same
-        # pattern the reply-header pass uses) — "**Thanks**," keeps its
-        # trailing markers before the comma, so edge-only stripping
-        # misses them. The raw line was already tested above, so a "___"
-        # delimiter can't be destroyed by this.
-        emphasis_stripped = (
-            _EMPHASIS_PATTERN.sub("", stripped)
-            if "*" in stripped or "_" in stripped else stripped
-        )
-        if emphasis_stripped and _SIGNATURE_TRIGGER_PATTERN.match(emphasis_stripped):
+        elif _CONFIDENTIALITY_PATTERN.search(stripped):
             sig_start = i
-            break
-
-        # Check for confidentiality notice
-        if _CONFIDENTIALITY_PATTERN.search(stripped):
-            sig_start = i
-            break
+        # Never strip the whole message.
+        if sig_start is not None:
+            if any(line.strip() for line in lines[:sig_start]):
+                break
+            sig_start = None
 
     if sig_start is not None:
         text = "\n".join(lines[:sig_start])
@@ -800,15 +1004,28 @@ def _strip_signatures(text: str) -> str:
     return text
 
 
-_UNSUB_TEXT_PATTERNS = re.compile(
-    r"^.*(?:unsubscribe|opt[\s-]?out|email\s+preferences|manage\s+subscriptions?"
-    r"|update\s+(?:your\s+)?preferences|no\s+longer\s+wish\s+to\s+receive"
-    r"|stop\s+receiving|view\s+(?:in|this\s+email\s+in)\s+(?:your\s+)?browser"
+# Footer wording only.  Bare "opt out", "mailing list" or "unsubscribe" turn up
+# in real content, so each needs the phrasing a footer gives it.
+_FOOTER_PATTERN = re.compile(
+    r"(?:\bto|click\s+here\s+to)\s+unsubscribe\b"
+    r"|\bunsubscribe\s+(?:here|from\s+(?:this|these|our|all)|at\s+any\s+time|instantly)"
+    r"|^\W*unsubscribe\b(?!\s+(?:the|an?|my|our|their)\b)"
+    r"|[|·•]\s*unsubscribe\b|\bunsubscribe\s*[|·•]"
+    r"|\bopt[\s-]?out\s+(?:of\s+(?:these|future|further|all|marketing)\b|here\b)"
+    r"|\bclick\s+here\s+to\s+opt[\s-]?out"
+    r"|(?:manage|update|change|edit)\s+(?:your|my)\s+(?:[a-z]+\s+)?"
+    r"(?:preferences|subscriptions?|notification\s+settings)"
+    r"|^\W*(?:(?:manage|update)\s+)?(?:email\s+preferences|subscription\s+preferences"
+    r"|notification\s+settings|manage\s+subscriptions?)\b"
+    r"|no\s+longer\s+wish\s+to\s+receive|stop\s+receiving\s+(?:these|our)\b"
+    r"|you(?:['’]re|\s+are)\s+receiving\s+this\s+(?:[a-z-]+\s+)?because"
+    r"|view\s+(?:in|this\s+e-?mail\s+in)\s+(?:your\s+)?browser"
     r"|add\s+us\s+to\s+your\s+address\s+book"
-    r"|problems?\s+(?:viewing|displaying)\s+this\s+email"
-    r"|click\s+here\s+to\s+view\s+this\s+message).*$",
-    re.IGNORECASE | re.MULTILINE,
+    r"|problems?\s+(?:viewing|displaying)\s+this\s+e-?mail"
+    r"|click\s+here\s+to\s+view\s+this\s+message",
+    re.IGNORECASE,
 )
+_SENTENCE_BREAK = re.compile(r"(?<=[.!?])\s+|(?<=[。！？])")
 
 _ADDRESS_BLOCK = re.compile(
     r"^.*(?:\d{4,5}\s+[A-Z][a-z]+\s+(?:St|Ave|Blvd|Rd|Dr|Ln|Way|Ct|Pl)"  # US street addr
@@ -818,19 +1035,33 @@ _ADDRESS_BLOCK = re.compile(
 
 
 def _strip_unsubscribe_text(text: str) -> str:
-    """Remove unsubscribe and preference management lines from text."""
-    text = _UNSUB_TEXT_PATTERNS.sub("", text)
-    return text
+    """Remove unsubscribe and preference-management sentences from text."""
+    lines = text.split("\n")
+    for i, line in enumerate(lines):
+        if _FOOTER_PATTERN.search(line):
+            lines[i] = " ".join(
+                part for part in _SENTENCE_BREAK.split(line)
+                if not _FOOTER_PATTERN.search(part)
+            )
+    return "\n".join(lines)
 
 
 # ⚡ Bolt Optimization: Pre-compiled regex patterns for _collapse_whitespace
 _TRAILING_WS_PATTERN = re.compile(r"[ \t]+$", flags=re.MULTILINE)
 _MULTIPLE_NEWLINES_PATTERN = re.compile(r"\n{3,}")
+# Preheader padding: runs of zero-width / no-break characters.  A single
+# ZWNJ/ZWJ is meaningful (Persian, emoji), hence three or more.
+_INVISIBLE_RUN_PATTERN = re.compile(
+    r"(?:[\u00ad\u034f\u200b-\u200d\u2007\ufeff\xa0][ \t]*){3,}"
+)
 
 def _collapse_whitespace(text: str) -> str:
     """Collapse multiple blank lines, trailing spaces, normalize whitespace."""
     # ⚡ Bolt Optimization: Use module-level pre-compiled regex objects for ~1.5x speedup
     # Fast-path: bypass regex entirely if target characters are absent.
+
+    if not text.isascii():
+        text = _INVISIBLE_RUN_PATTERN.sub(" ", text)
 
     # Strip trailing whitespace from each line
     text = (
@@ -872,6 +1103,23 @@ def _normalize_date(date_str: str) -> str:
 
     # Return as-is if we can't parse
     return date_str
+
+
+def utc_date(value: object) -> str | None:
+    """Upstream ISO timestamp in UTC; anything already UTC is left alone.
+
+    Naive values are read as UTC and unparseable text passes through.
+    ``None`` for non-strings, so ``core.safe.conform`` drops the field.
+    """
+    if not isinstance(value, str):
+        return None
+    try:
+        dt = datetime.fromisoformat(value)
+        if dt.tzinfo is not None and not dt.utcoffset():
+            return value
+        return _normalize_date(value)
+    except (ValueError, OverflowError):
+        return value
 
 
 def _normalize_address(addr: str) -> str:

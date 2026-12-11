@@ -3,9 +3,15 @@
 Usage::
 
     ts4k-mcp                           # stdio transport (default)
-    ts4k-mcp --transport http          # HTTP transport on port 8000
+    ts4k-mcp --transport http          # HTTP on 127.0.0.1:8000
     ts4k-mcp --transport http --port 9000
+    ts4k-mcp --transport http --host 0.0.0.0 --token-file /run/secrets/t
     ts4k-mcp --context agent-morning   # scoped watermarks + stats
+
+HTTP transport binds loopback unless ``--host`` says otherwise.  A Bearer
+token (``TS4K_MCP_TOKEN``, ``TS4K_MCP_TOKEN_FILE`` or ``--token-file``) is
+enforced on every request when configured, and is mandatory for any
+non-loopback bind — the server refuses to start without one.
 
 The ``--context`` flag scopes watermarks and stats to a subdirectory so
 multiple agents/sessions can have independent read positions while sharing
@@ -17,10 +23,17 @@ from __future__ import annotations
 import argparse
 import asyncio
 import contextlib
+import hashlib
+import hmac
+import inspect
 import io
+import ipaddress
+import os
 import shlex
+import weakref
+from pathlib import Path
 
-from mcp.server.fastmcp import FastMCP
+from mcp.server.fastmcp import Context, FastMCP
 
 from ts4k import commands
 from ts4k.state.refs import RefTable
@@ -35,8 +48,28 @@ mcp = FastMCP(
     ),
 )
 
-# Session-scoped ref table — accumulates across tool calls within one connection.
+# Ref tables accumulate across tool calls within one MCP session, and are
+# never shared between sessions: on HTTP transport several clients share
+# this process, and refs one client was shown must not resolve for another.
+# Keyed weakly, so a table goes away with its session.
+_session_refs: weakref.WeakKeyDictionary[object, RefTable] = weakref.WeakKeyDictionary()
+
+# Fallback for direct calls outside any MCP request (tests, embedding).
 _refs = RefTable()
+
+
+def _refs_for(ctx: Context | None) -> RefTable:
+    """Return the calling session's ref table (stdio has exactly one)."""
+    if ctx is None:
+        return _refs
+    try:
+        session = ctx.session
+    except ValueError:  # no active request context
+        return _refs
+    table = _session_refs.get(session)
+    if table is None:
+        table = _session_refs[session] = RefTable()
+    return table
 
 
 # ---------------------------------------------------------------------------
@@ -52,6 +85,7 @@ async def whatsnew(
     fmt: str = "pipe",
     filter: bool = False,
     threads: bool = False,
+    ctx: Context | None = None,
 ) -> str:
     """Check for new messages using keyed watermarks.
 
@@ -69,7 +103,7 @@ async def whatsnew(
     """
     result = await commands.whatsnew(
         key=key, source=source, count=count, fmt=fmt,
-        filter=filter, ref_table=_refs, threads=threads,
+        filter=filter, ref_table=_refs_for(ctx), threads=threads,
     )
     if result.error:
         return result.error
@@ -77,28 +111,28 @@ async def whatsnew(
 
 
 @mcp.tool()
-async def get(id: str, fmt: str = "pipe") -> str:
+async def get(id: str, fmt: str = "pipe", ctx: Context | None = None) -> str:
     """Read a single message by its prefixed ID or short ref.
 
     Args:
         id: Message ID (e.g. "g:18f6a2b3c4e5f6a7") or short ref (e.g. "3").
         fmt: Output format — "pipe" (default), "json", or "xml".
     """
-    result = await commands.get_message(id=id, fmt=fmt, ref_table=_refs)
+    result = await commands.get_message(id=id, fmt=fmt, ref_table=_refs_for(ctx))
     if result.error:
         return result.error
     return result.output
 
 
 @mcp.tool()
-async def thread(tid: str, fmt: str = "pipe") -> str:
+async def thread(tid: str, fmt: str = "pipe", ctx: Context | None = None) -> str:
     """Read a thread or conversation by its prefixed ID or short ref.
 
     Args:
         tid: Thread/chat ID (e.g. "g:18f6a2b3c4e5f6a8") or short ref (e.g. "3").
         fmt: Output format — "pipe" (default), "json", or "xml".
     """
-    result = await commands.get_thread(tid=tid, fmt=fmt, ref_table=_refs)
+    result = await commands.get_thread(tid=tid, fmt=fmt, ref_table=_refs_for(ctx))
     if result.error:
         return result.error
     return result.output
@@ -115,6 +149,7 @@ async def list_tool(
     fmt: str = "pipe",
     filter: bool = False,
     threads: bool = False,
+    ctx: Context | None = None,
 ) -> str:
     """Search and list messages. All filters stack.
 
@@ -140,7 +175,7 @@ async def list_tool(
         count=count,
         fmt=fmt,
         filter=filter,
-        ref_table=_refs,
+        ref_table=_refs_for(ctx),
         threads=threads,
     )
     if result.error:
@@ -174,6 +209,7 @@ async def admin(cmd: str) -> str:
     Commands:
       contacts list|link|unlink|find    Cross-platform identity map
       contacts sync [--apply]           Import a CardDAV address book (preview by default)
+      contacts context ALIAS            Dossier from cache: ids, counts, threads
       filter show|add-sender|rm-sender|add-domain|rm-domain|add-pattern|rm-pattern|add-category|rm-category|reset
       cache stats|clear [--source S]    Manage message cache
       preload -s SOURCE [--query Q] [--since 30d] [--bg]
@@ -223,6 +259,7 @@ async def manage(
     folder: str | None = None,
     dry_run: bool = False,
     thread: bool = False,
+    ctx: Context | None = None,
 ) -> str:
     """Manage mailbox: archive, label, mark read/unread, trash.
 
@@ -235,7 +272,7 @@ async def manage(
         label: Label/category name (required for label/unlabel).
         folder: Folder name (required for move, O365 only).
         dry_run: Preview actions without executing (default false).
-        thread: Apply to every message in the thread, one call (Gmail only).
+        thread: Apply to every message in the thread (Gmail, O365).
     """
     return await commands.manage_message(
         action=action,
@@ -243,7 +280,7 @@ async def manage(
         label=label,
         folder=folder,
         dry_run=dry_run,
-        ref_table=_refs,
+        ref_table=_refs_for(ctx),
         thread=thread,
     )
 
@@ -255,6 +292,7 @@ async def draft(
     subject: str,
     body: str,
     reply_to: str | None = None,
+    ctx: Context | None = None,
 ) -> str:
     """Create a draft message. NEVER sends. Requires source level >= draft.
 
@@ -275,7 +313,7 @@ async def draft(
         subject=subject,
         body=body,
         reply_to=reply_to,
-        ref_table=_refs,
+        ref_table=_refs_for(ctx),
     )
 
 
@@ -288,6 +326,8 @@ async def cal(
     from_date: str | None = None,
     to_date: str | None = None,
     format: str = "pipe",
+    context: bool | None = None,
+    ctx: Context | None = None,
 ) -> str:
     """Calendar: view events across configured calendar sources (Google Calendar and O365).
 
@@ -302,24 +342,33 @@ async def cal(
         from_date: Start date for 'range' view (YYYY-MM-DD).
         to_date: End date for 'range' view (YYYY-MM-DD).
         format: Output format — "pipe" (default), "json", or "xml".
+        context: Per-attendee unread/last-thread context from the local cache
+            (no API calls). Default: on for 'event', off for today/tomorrow/week.
     """
     if view == "event" and ref:
         return await commands.cal_event(
-            ref_or_id=ref, source=source, fmt=format, ref_table=_refs,
+            ref_or_id=ref, source=source, fmt=format, ref_table=_refs_for(ctx),
+            context=context is not False,
         )
     elif view == "tomorrow":
-        r = await commands.cal_tomorrow(source=source, fmt=format, ref_table=_refs)
+        r = await commands.cal_tomorrow(
+            source=source, fmt=format, ref_table=_refs_for(ctx), context=bool(context),
+        )
     elif view == "week":
-        r = await commands.cal_week(source=source, fmt=format, ref_table=_refs)
+        r = await commands.cal_week(
+            source=source, fmt=format, ref_table=_refs_for(ctx), context=bool(context),
+        )
     elif view == "next":
-        r = await commands.cal_next(source=source, count=count, fmt=format, ref_table=_refs)
+        r = await commands.cal_next(source=source, count=count, fmt=format, ref_table=_refs_for(ctx))
     elif view == "range" and from_date and to_date:
         r = await commands.cal_range(
             source=source, from_date=from_date, to_date=to_date,
-            fmt=format, ref_table=_refs,
+            fmt=format, ref_table=_refs_for(ctx),
         )
     else:  # default: today
-        r = await commands.cal_today(source=source, fmt=format, ref_table=_refs)
+        r = await commands.cal_today(
+            source=source, fmt=format, ref_table=_refs_for(ctx), context=bool(context),
+        )
 
     return r.error if r.error else r.output
 
@@ -333,6 +382,7 @@ async def cal_create(
     description: str | None = None,
     location: str | None = None,
     attendees: str | None = None,
+    ctx: Context | None = None,
 ) -> str:
     """Create a calendar event.
 
@@ -353,7 +403,7 @@ async def cal_create(
     return await commands.cal_create(
         source=source, title=title, start=start, end=end,
         description=description, location=location,
-        attendees=att_list, ref_table=_refs,
+        attendees=att_list, ref_table=_refs_for(ctx),
     )
 
 
@@ -368,6 +418,7 @@ async def cal_manage(
     end: str | None = None,
     description: str | None = None,
     location: str | None = None,
+    ctx: Context | None = None,
 ) -> str:
     """Modify a calendar event or RSVP.
 
@@ -391,7 +442,7 @@ async def cal_manage(
         if not status:
             return "Error: --status required for rsvp (accepted/declined/tentative)"
         return await commands.cal_rsvp(
-            ref_or_id=ref, source=source, status=status, ref_table=_refs,
+            ref_or_id=ref, source=source, status=status, ref_table=_refs_for(ctx),
         )
     elif action == "update":
         fields = {}
@@ -400,7 +451,7 @@ async def cal_manage(
             if val is not None:
                 fields[name] = val
         return await commands.cal_update(
-            ref_or_id=ref, source=source, ref_table=_refs, **fields,
+            ref_or_id=ref, source=source, ref_table=_refs_for(ctx), **fields,
         )
     return f"Error: unknown action '{action}'"
 
@@ -452,7 +503,7 @@ async def _run_cli_command(cmd: str) -> str:
                 if not hasattr(args, "func") or args.func is None:
                     return f"Error: incomplete command. Try: {argv[0]} --help"
 
-                if asyncio.iscoroutinefunction(args.func):
+                if inspect.iscoroutinefunction(args.func):
                     await args.func(args)
                 else:
                     args.func(args)
@@ -472,23 +523,167 @@ async def _run_cli_command(cmd: str) -> str:
 
 
 def _apply_context(context: str) -> None:
-    """Scope watermarks and stats to a context subdirectory.
+    """Scope watermarks (plain and keyed) and stats to a context subdirectory.
 
-    Sources, contacts, and filters remain in the global config dir.
+    Sources, contacts, filters and the cache remain in the global config dir.
+    A keyed watermark new to the context starts from the global one.
     """
     from ts4k import state
-    from ts4k.state import stats as stats_mod
-    from ts4k.state import watermarks as wm_mod
+    from ts4k.state import keyed_watermarks
 
     base = state.get_config_dir().path
-    ctx_dir = base / "contexts" / context
+    state.StateContext(base / "contexts" / context).apply(state.CONTEXT_SCOPED)
+    keyed_watermarks._SEED_DIR = base
 
-    # Patch the module-level config dir and derived file paths
-    wm_mod._CONFIG_DIR = ctx_dir
-    wm_mod._WM_FILE = ctx_dir / "watermarks.json"
 
-    stats_mod._CONFIG_DIR = ctx_dir
-    stats_mod._STATS_FILE = ctx_dir / "stats.json"
+# ---------------------------------------------------------------------------
+# HTTP transport: bind, auth
+# ---------------------------------------------------------------------------
+
+_MIN_TOKEN_LEN = 16
+
+
+def _is_loopback(host: str) -> bool:
+    """True only for hosts that cannot be reached from another machine."""
+    if host.lower() == "localhost":
+        return True
+    try:
+        return ipaddress.ip_address(host.strip("[]")).is_loopback
+    except ValueError:
+        return False  # any other hostname may resolve to a routable address
+
+
+def _resolve_http_token(token_file: str | None) -> str:
+    """Resolve the HTTP Bearer token, or ``""`` when none is configured.
+
+    Order: ``--token-file``, ``TS4K_MCP_TOKEN``, ``TS4K_MCP_TOKEN_FILE``.
+    A configured-but-unusable source (missing file, empty, too short) is a
+    startup error, never a silent fall-through to "no auth".
+    """
+    source = "--token-file"
+    path = token_file
+    token = ""
+    if not path:
+        if "TS4K_MCP_TOKEN" in os.environ:
+            # Set-but-blank is a failed secret expansion, not "no auth".
+            token = os.environ["TS4K_MCP_TOKEN"].strip()
+            source = "TS4K_MCP_TOKEN"
+            if not token:
+                raise SystemExit("ts4k-mcp: TS4K_MCP_TOKEN is set but empty")
+        elif "TS4K_MCP_TOKEN_FILE" in os.environ:
+            path = os.environ["TS4K_MCP_TOKEN_FILE"].strip()
+            source = "TS4K_MCP_TOKEN_FILE"
+            if not path:
+                raise SystemExit("ts4k-mcp: TS4K_MCP_TOKEN_FILE is set but empty")
+    if path:
+        try:
+            # utf-8-sig: a BOM from a Windows editor is not part of the token.
+            token = Path(path).expanduser().read_text(encoding="utf-8-sig").strip()
+        except OSError as exc:
+            raise SystemExit(f"ts4k-mcp: cannot read token file ({source}): {exc.strerror}")
+        if not token:
+            raise SystemExit(f"ts4k-mcp: token file ({source}) is empty")
+    if token and len(token) < _MIN_TOKEN_LEN:
+        raise SystemExit(
+            f"ts4k-mcp: token from {source} is shorter than {_MIN_TOKEN_LEN} characters"
+        )
+    return token
+
+
+def _check_http_bind(host: str, token: str) -> None:
+    """Fail closed: refuse a weak token, or a non-loopback bind with none."""
+    if token and len(token) < _MIN_TOKEN_LEN:
+        raise SystemExit(f"ts4k-mcp: token is shorter than {_MIN_TOKEN_LEN} characters")
+    if not _is_loopback(host) and not token:
+        raise SystemExit(
+            f"ts4k-mcp: refusing to bind {host!r} without auth. Set "
+            "TS4K_MCP_TOKEN / TS4K_MCP_TOKEN_FILE or pass --token-file, "
+            "or bind 127.0.0.1."
+        )
+
+
+class _HTTPGate:
+    """ASGI wrapper: ``/healthz`` plus Bearer-token auth on everything else.
+
+    The token is compared as a SHA-256 digest with ``hmac.compare_digest``
+    — constant time, and independent of the presented token's length.  It
+    is never logged or echoed back.
+    """
+
+    def __init__(self, app, token: str) -> None:
+        self._app = app
+        self._digest = hashlib.sha256(token.encode("utf-8")).digest() if token else None
+
+    async def __call__(self, scope, receive, send) -> None:
+        if scope["type"] == "lifespan":
+            await self._app(scope, receive, send)
+            return
+        if scope["type"] != "http":  # websockets: not part of MCP
+            await send({"type": "websocket.close", "code": 1008})
+            return
+        if scope.get("path") == "/healthz" and scope.get("method") in ("GET", "HEAD"):
+            await _plain(send, 200, b"ok")
+            return
+        if self._digest is not None and not self._authorized(scope):
+            await _plain(
+                send, 401, b"unauthorized",
+                [(b"www-authenticate", b'Bearer realm="ts4k"')],
+            )
+            return
+        await self._app(scope, receive, send)
+
+    def _authorized(self, scope) -> bool:
+        values = [v for k, v in scope.get("headers", []) if k.lower() == b"authorization"]
+        if len(values) != 1:
+            return False
+        scheme, _, presented = values[0].partition(b" ")
+        if scheme.lower() != b"bearer" or not presented.strip():
+            return False
+        digest = hashlib.sha256(presented.strip()).digest()
+        return hmac.compare_digest(digest, self._digest)
+
+
+async def _plain(send, status: int, body: bytes, extra=()) -> None:
+    await send({
+        "type": "http.response.start",
+        "status": status,
+        "headers": [
+            (b"content-type", b"text/plain"),
+            (b"content-length", str(len(body)).encode()),
+            *extra,
+        ],
+    })
+    await send({"type": "http.response.body", "body": body})
+
+
+def build_http_app(host: str, token: str):
+    """Build the gated streamable-HTTP ASGI app for *host*.
+
+    Enforces the fail-closed bind rule itself, so no caller can assemble
+    an open non-loopback app by skipping ``main``.
+    """
+    from mcp.server.transport_security import TransportSecuritySettings
+
+    _check_http_bind(host, token)
+    mcp.settings.host = host
+    if _is_loopback(host):
+        # Set explicitly every time, so an earlier non-loopback build in the
+        # same process can't leave the guard off.
+        mcp.settings.transport_security = TransportSecuritySettings(
+            enable_dns_rebinding_protection=True,
+            allowed_hosts=["127.0.0.1:*", "localhost:*", "[::1]:*"],
+            allowed_origins=["http://127.0.0.1:*", "http://localhost:*", "http://[::1]:*"],
+        )
+    else:
+        # The DNS-rebinding guard only knows loopback Host headers and would
+        # 421 every remote client; the Bearer token is the guard here (a
+        # rebinding page cannot present it).
+        mcp.settings.transport_security = TransportSecuritySettings(
+            enable_dns_rebinding_protection=False,
+        )
+    # A session manager's run() is single-use; give each app its own.
+    mcp._session_manager = None
+    return _HTTPGate(mcp.streamable_http_app(), token)
 
 
 # ---------------------------------------------------------------------------
@@ -518,6 +713,15 @@ def main() -> None:
         default=8000,
         help="HTTP port (only with --transport http, default: 8000)",
     )
+    parser.add_argument(
+        "--host",
+        default="127.0.0.1",
+        help="HTTP bind address (default: 127.0.0.1). Non-loopback requires a token.",
+    )
+    parser.add_argument(
+        "--token-file",
+        help="File holding the HTTP Bearer token (else TS4K_MCP_TOKEN / TS4K_MCP_TOKEN_FILE)",
+    )
 
     args = parser.parse_args()
 
@@ -528,11 +732,23 @@ def main() -> None:
     state.set_config_dir(resolved.path, reason=resolved.reason)
 
     if args.context:
+        # One plain directory name: "../../x" must not leave contexts/.
+        from ts4k.core.safe import safe_child_path
+        try:
+            safe_child_path(Path("contexts"), args.context)
+        except ValueError:
+            parser.error(f"invalid --context name: {args.context!r}")
         _apply_context(args.context)
 
     if args.transport == "http":
-        mcp.settings.port = args.port
-        mcp.run(transport="streamable-http")
+        import uvicorn
+
+        token = _resolve_http_token(args.token_file)
+        app = build_http_app(args.host, token)
+        uvicorn.run(
+            app, host=args.host, port=args.port,
+            log_level=mcp.settings.log_level.lower(),
+        )
     else:
         mcp.run(transport="stdio")
 

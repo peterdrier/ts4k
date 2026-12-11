@@ -30,6 +30,8 @@ import os
 from pathlib import Path
 from typing import Any
 
+from ts4k.state._lock import locked
+
 _CONFIG_DIR = Path(os.environ.get("TS4K_CONFIG_DIR", "~/.config/ts4k")).expanduser()
 _FILTERS_FILE = _CONFIG_DIR / "filters.json"
 
@@ -82,6 +84,7 @@ def get_config() -> dict[str, Any]:
     return _load()
 
 
+@locked(lambda: _FILTERS_FILE)
 def set_config(config: dict[str, Any]) -> dict[str, Any]:
     """Replace the entire filter config.  Returns the saved config."""
     merged = dict(_DEFAULTS)
@@ -90,6 +93,7 @@ def set_config(config: dict[str, Any]) -> dict[str, Any]:
     return merged
 
 
+@locked(lambda: _FILTERS_FILE)
 def add_sender(sender: str) -> list[str]:
     """Add a sender to the skip list.  Returns the updated list."""
     data = _load()
@@ -100,6 +104,7 @@ def add_sender(sender: str) -> list[str]:
     return data["skip_senders"]
 
 
+@locked(lambda: _FILTERS_FILE)
 def remove_sender(sender: str) -> list[str]:
     """Remove a sender from the skip list.  Returns the updated list."""
     data = _load()
@@ -110,6 +115,7 @@ def remove_sender(sender: str) -> list[str]:
     return data["skip_senders"]
 
 
+@locked(lambda: _FILTERS_FILE)
 def add_domain(domain: str) -> list[str]:
     """Add a domain to the skip list.  Returns the updated list."""
     data = _load()
@@ -120,6 +126,7 @@ def add_domain(domain: str) -> list[str]:
     return data["skip_domains"]
 
 
+@locked(lambda: _FILTERS_FILE)
 def remove_domain(domain: str) -> list[str]:
     """Remove a domain from the skip list.  Returns the updated list."""
     data = _load()
@@ -130,6 +137,7 @@ def remove_domain(domain: str) -> list[str]:
     return data["skip_domains"]
 
 
+@locked(lambda: _FILTERS_FILE)
 def add_pattern(pattern: str) -> list[str]:
     """Add a regex pattern to skip.  Returns the updated list."""
     data = _load()
@@ -140,6 +148,7 @@ def add_pattern(pattern: str) -> list[str]:
     return data["skip_patterns"]
 
 
+@locked(lambda: _FILTERS_FILE)
 def remove_pattern(pattern: str) -> list[str]:
     """Remove a pattern from the skip list.  Returns the updated list."""
     data = _load()
@@ -150,6 +159,7 @@ def remove_pattern(pattern: str) -> list[str]:
     return data["skip_patterns"]
 
 
+@locked(lambda: _FILTERS_FILE)
 def add_category(category: str) -> list[str]:
     """Add a message category to the skip list.  Returns the updated list."""
     data = _load()
@@ -160,6 +170,7 @@ def add_category(category: str) -> list[str]:
     return data["skip_categories"]
 
 
+@locked(lambda: _FILTERS_FILE)
 def remove_category(category: str) -> list[str]:
     """Remove a category from the skip list.  Returns the updated list."""
     data = _load()
@@ -170,6 +181,7 @@ def remove_category(category: str) -> list[str]:
     return data["skip_categories"]
 
 
+@locked(lambda: _FILTERS_FILE)
 def set_skip_groups(skip: bool) -> bool:
     """Set whether to skip group chat messages.  Returns the new value."""
     data = _load()
@@ -178,6 +190,7 @@ def set_skip_groups(skip: bool) -> bool:
     return data["skip_groups"]
 
 
+@locked(lambda: _FILTERS_FILE)
 def reset() -> dict[str, Any]:
     """Reset filter config to defaults.  Returns the default config."""
     if _FILTERS_FILE.exists():

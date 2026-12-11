@@ -20,6 +20,8 @@ import os
 from datetime import datetime, timezone
 from pathlib import Path
 
+from ts4k.state._lock import locked
+
 _CONFIG_DIR = Path(os.environ.get("TS4K_CONFIG_DIR", "~/.config/ts4k")).expanduser()
 _WM_FILE = _CONFIG_DIR / "watermarks.json"
 
@@ -45,6 +47,7 @@ def get(source: str) -> str | None:
     return _load().get(source)
 
 
+@locked(lambda: _WM_FILE)
 def update(source: str, timestamp: str | None = None) -> str:
     """Set the watermark for *source* to *timestamp* (default: now UTC).
 
@@ -58,6 +61,7 @@ def update(source: str, timestamp: str | None = None) -> str:
     return timestamp
 
 
+@locked(lambda: _WM_FILE)
 def clear(source: str | None = None) -> None:
     """Clear watermark for *source*, or all watermarks if *source* is ``None``."""
     if source is None:

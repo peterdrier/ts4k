@@ -1436,3 +1436,10 @@ class TestGmailAdapterIntegration:
                 thread = await adapter.read_thread(results[0]["thread_id"])
                 assert "messages" in thread
                 assert thread["message_count"] >= 1
+
+
+def test_full_message_carries_unread_state():
+    from ts4k.adapters.gmail import _msg_to_full
+
+    assert _msg_to_full({"id": "1", "labelIds": ["UNREAD"]}, "g")["unread"] is True
+    assert _msg_to_full({"id": "1", "labelIds": ["INBOX"]}, "g")["unread"] is False

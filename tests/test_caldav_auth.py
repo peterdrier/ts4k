@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import os
+import sys
 from pathlib import Path
 
 from ts4k.auth.caldav import (
@@ -11,6 +12,14 @@ from ts4k.auth.caldav import (
     load_credentials,
     save_credentials,
 )
+
+
+def _assert_owner_only(path: Path) -> None:
+    """0600 on POSIX.  Windows has no group/other mode bits to assert on —
+    there the write must simply have succeeded (no POSIX-only call crashed)."""
+    assert path.is_file()
+    if sys.platform != "win32":
+        assert (path.stat().st_mode & 0o777) == 0o600
 
 
 def test_path_layout(tmp_path: Path):
@@ -42,7 +51,7 @@ def test_file_permissions_0600(tmp_path: Path):
         server_url=ICLOUD_CALDAV_URL,
         config_dir=tmp_path,
     )
-    assert (path.stat().st_mode & 0o777) == 0o600
+    _assert_owner_only(path)
 
 
 def test_permissions_come_from_creation_not_followup_chmod(tmp_path: Path, monkeypatch):
@@ -63,7 +72,7 @@ def test_permissions_come_from_creation_not_followup_chmod(tmp_path: Path, monke
         )
     finally:
         os.umask(old_umask)
-    assert (path.stat().st_mode & 0o777) == 0o600
+    _assert_owner_only(path)
 
 
 def test_rewrite_tightens_preexisting_loose_permissions(tmp_path: Path):
@@ -79,7 +88,7 @@ def test_rewrite_tightens_preexisting_loose_permissions(tmp_path: Path):
         server_url=ICLOUD_CALDAV_URL,
         config_dir=tmp_path,
     )
-    assert (path.stat().st_mode & 0o777) == 0o600
+    _assert_owner_only(path)
 
 
 def test_load_missing_returns_none(tmp_path: Path):

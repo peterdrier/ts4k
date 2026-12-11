@@ -46,6 +46,8 @@ from typing import Any
 import httpx
 
 from ts4k.adapters.base import BaseAdapter
+from ts4k.core.normalize import utc_date
+from ts4k.core.safe import conform, quote_path_segment, require
 
 logger = logging.getLogger(__name__)
 
@@ -84,8 +86,9 @@ def resolve_token(token: str | None = None, token_file: str | None = None) -> st
     """Resolve the PAT, or ``""`` when none is configured.
 
     Order: explicit config value, config file, then ``GITHUB_TOKEN`` /
-    ``GH_TOKEN`` — the two variables the ``gh`` CLI itself reads.  The
-    token is never logged; only whether one was found.
+    ``GH_TOKEN`` — the two variables the ``gh`` CLI itself reads — then
+    ``GITHUB_TOKEN_FILE`` (a mounted secret, e.g. in Docker).  The token is
+    never logged; only whether one was found.
     """
     if token and token.strip():
         return token.strip()
@@ -97,6 +100,9 @@ def resolve_token(token: str | None = None, token_file: str | None = None) -> st
         env = os.environ.get(var, "").strip()
         if env:
             return env
+    env_file = os.environ.get("GITHUB_TOKEN_FILE", "").strip()
+    if env_file:
+        return _read_token_file(env_file)
     return ""
 
 
@@ -140,6 +146,24 @@ _SUBJECT_CATEGORIES = {
 _DEPENDABOT_TITLE = re.compile(r"^Bump \S+ from \S+ to \S+", re.IGNORECASE)
 
 
+# Expected shapes of API payloads (see ``core.safe.conform``).
+_USER = {"login": str}
+_NOTIFICATION = {
+    "id": (str, int), "reason": str, "updated_at": utc_date,
+    "subject": {"title": str, "url": str, "type": str},
+    "repository": {"full_name": str},
+}
+_ISSUE = {
+    "user": _USER, "title": str, "body": str, "state": str, "html_url": str,
+    "comments": int, "created_at": utc_date, "updated_at": utc_date,
+    "url": str, "repository_url": str, "number": (str, int),
+}
+_COMMENT = {
+    "id": (str, int), "user": _USER, "body": str, "html_url": str,
+    "state": str, "created_at": utc_date, "submitted_at": utc_date,
+}
+
+
 def classify(notification: dict) -> str:
     """Return the ts4k category for a GitHub notification object."""
     subject = notification.get("subject") or {}
@@ -162,19 +186,19 @@ def classify(notification: dict) -> str:
 # ID handling
 # ---------------------------------------------------------------------------
 
-_ISSUE_ID = re.compile(r"^([^/\s]+)/([^/#\s]+)#(\d+)$")
-_COMMENT_ID = re.compile(r"^([^/\s]+)/([^/#\s]+)/comments/(\d+)$")
+_ISSUE_ID = re.compile(r"^([^/\s]+)/([^/#\s]+)#([0-9]+)\Z")
+_COMMENT_ID = re.compile(r"^([^/\s]+)/([^/#\s]+)/comments/([0-9]+)\Z")
 # Inline PR review comments are numbered in their own sequence and are only
 # readable via /pulls/comments/{id}, so they need an ID distinct from an
 # issue comment's — the two ranges overlap, and a shared shape would send
 # one to the wrong endpoint.
-_REVIEW_COMMENT_ID = re.compile(r"^([^/\s]+)/([^/#\s]+)/pull-comments/(\d+)$")
+_REVIEW_COMMENT_ID = re.compile(r"^([^/\s]+)/([^/#\s]+)/pull-comments/([0-9]+)\Z")
 # A review submission's single-item endpoint is nested under its pull
 # request (/pulls/{number}/reviews/{id}), so the ID must carry the PR
 # number as well — unlike an issue comment or inline review comment, whose
 # endpoints are addressable by comment ID alone.
-_REVIEW_ID = re.compile(r"^([^/\s]+)/([^/#\s]+)/pulls/(\d+)/reviews/(\d+)$")
-_NOTIFICATION_ID = re.compile(r"^\d+$")
+_REVIEW_ID = re.compile(r"^([^/\s]+)/([^/#\s]+)/pulls/([0-9]+)/reviews/([0-9]+)\Z")
+_NOTIFICATION_ID = re.compile(r"^[0-9]+\Z")
 
 
 def _strip_prefix(prefixed_id: str, prefix: str) -> str:
@@ -213,9 +237,16 @@ def parse_id(raw_id: str) -> tuple[str, tuple[str, ...]]:
     )
 
 
+def _url_path(url: str) -> str:
+    try:
+        return httpx.URL(url).path.strip("/")
+    except httpx.InvalidURL as exc:
+        raise ValueError(f"malformed URL: {url!r}") from exc
+
+
 def _repo_from_url(url: str) -> tuple[str, str]:
     """Extract ``(owner, repo)`` from any api.github.com repo URL."""
-    parts = httpx.URL(url).path.strip("/").split("/")
+    parts = _url_path(url).split("/")
     if len(parts) >= 3 and parts[0] == "repos":
         return parts[1], parts[2]
     raise ValueError(f"Cannot derive a repository from {url!r}")
@@ -228,7 +259,7 @@ def _issue_ref_from_url(url: str) -> str:
     have no issue number, and guessing one from the trailing path segment
     would build an ID pointing at an unrelated issue.
     """
-    parts = httpx.URL(url).path.strip("/").split("/")
+    parts = _url_path(url).split("/")
     if (
         len(parts) >= 5
         and parts[0] == "repos"
@@ -550,7 +581,10 @@ class GitHubAdapter(BaseAdapter):
             data = await self._get("/notifications", params)
             if not isinstance(data, list) or not data:
                 break
-            results.extend(_notification_to_dict(n, self._prefix) for n in data)
+            results.extend(
+                _notification_to_dict(n, self._prefix)
+                for n in conform(data, [_NOTIFICATION]) if n.get("id")
+            )
             if len(data) < _NOTIFICATIONS_PAGE_SIZE:
                 break
             page += 1
@@ -571,6 +605,12 @@ class GitHubAdapter(BaseAdapter):
         *query* is GitHub search syntax (``repo:owner/name is:open``).
         *page_token* is a 1-based page number.
         """
+        # Only a search hands out page tokens, and they are page numbers.
+        if page_token and not (
+            query and page_token.isascii() and page_token.isdigit() and int(page_token)
+        ):
+            raise ValueError(f"invalid page token: {page_token!r}")
+
         if sender or domain:
             return []
 
@@ -582,7 +622,7 @@ class GitHubAdapter(BaseAdapter):
             # from this listing.
             return await self._fetch_notifications(None, count)
 
-        page = int(page_token) if page_token and page_token.isdigit() else 1
+        page = int(page_token) if page_token else 1
         per_page = min(count, _SEARCH_PAGE_SIZE)
         data = await self._get(
             "/search/issues",
@@ -595,11 +635,12 @@ class GitHubAdapter(BaseAdapter):
             },
         )
 
-        items = data.get("items", []) if isinstance(data, dict) else []
+        data = require(data, {"total_count": int}, "search")
+        items = conform(data.get("items"), [_ISSUE]) or []
         results = [_search_item_to_dict(i, self._prefix) for i in items]
         results = [r for r in results if r][:count]
 
-        total = data.get("total_count", 0) if isinstance(data, dict) else 0
+        total = data.get("total_count", 0)
         # Use the actual page size, not the requested count: when count
         # exceeds GitHub's 100-item cap, per_page is capped but count isn't,
         # so comparing against count would understate how many pages remain
@@ -625,7 +666,10 @@ class GitHubAdapter(BaseAdapter):
             owner, repo, cid = parts
             review = kind == "review_comment"
             path = "pulls" if review else "issues"
-            comment = await self._get(f"/repos/{owner}/{repo}/{path}/comments/{cid}")
+            comment = require(
+                await self._get(f"/repos/{quote_path_segment(owner)}/{quote_path_segment(repo)}/{path}/comments/{cid}"),
+                _COMMENT, "comment",
+            )
             return _comment_to_dict(
                 comment, self._prefix, f"{owner}/{repo}", "",
                 segment="pull-comments" if review else "comments",
@@ -634,14 +678,15 @@ class GitHubAdapter(BaseAdapter):
         if kind == "review":
             owner, repo, number, rid = parts
             review_obj = await self._get(
-                f"/repos/{owner}/{repo}/pulls/{number}/reviews/{rid}"
+                f"/repos/{quote_path_segment(owner)}/{quote_path_segment(repo)}/pulls/{number}/reviews/{rid}"
             )
+            review_obj = require(review_obj, _COMMENT, "review")
             return _review_to_dict(review_obj, self._prefix, f"{owner}/{repo}", number, "")
 
         owner, repo, number = parts
         ref = f"{owner}/{repo}#{number}"
-        issue = await self._get(f"/repos/{owner}/{repo}/issues/{number}")
-        return _issue_to_dict(issue, self._prefix, ref)
+        issue = await self._get(f"/repos/{quote_path_segment(owner)}/{quote_path_segment(repo)}/issues/{number}")
+        return _issue_to_dict(require(issue, _ISSUE, "issue"), self._prefix, ref)
 
     async def read_thread(self, thread_id: str) -> dict:
         """Read an issue or PR together with its comments.
@@ -667,22 +712,22 @@ class GitHubAdapter(BaseAdapter):
         owner, repo, number = parts
         ref = f"{owner}/{repo}#{number}"
 
-        issue = await self._get(f"/repos/{owner}/{repo}/issues/{number}")
-        head = _issue_to_dict(issue, self._prefix, ref)
+        issue = await self._get(f"/repos/{quote_path_segment(owner)}/{quote_path_segment(repo)}/issues/{number}")
+        head = _issue_to_dict(require(issue, _ISSUE, "issue"), self._prefix, ref)
         subject = head.get("subject", "")
 
         replies: list[dict] = []
         page = 1
         while True:
             comments = await self._get(
-                f"/repos/{owner}/{repo}/issues/{number}/comments",
+                f"/repos/{quote_path_segment(owner)}/{quote_path_segment(repo)}/issues/{number}/comments",
                 {"per_page": _COMMENTS_PAGE_SIZE, "page": page},
             )
             if not isinstance(comments, list) or not comments:
                 break
             replies.extend(
                 _comment_to_dict(c, self._prefix, f"{owner}/{repo}", subject)
-                for c in comments
+                for c in conform(comments, [_COMMENT]) if c.get("id")
             )
             if len(comments) < _COMMENTS_PAGE_SIZE:
                 break
@@ -718,17 +763,17 @@ class GitHubAdapter(BaseAdapter):
         page = 1
         while True:
             reviews = await self._get(
-                f"/repos/{owner}/{repo}/pulls/{number}/reviews",
+                f"/repos/{quote_path_segment(owner)}/{quote_path_segment(repo)}/pulls/{number}/reviews",
                 {"per_page": _COMMENTS_PAGE_SIZE, "page": page},
             )
             if not isinstance(reviews, list) or not reviews:
                 break
             feedback.extend(
                 _review_to_dict(r, self._prefix, f"{owner}/{repo}", number, subject)
-                for r in reviews
+                for r in conform(reviews, [_COMMENT])
                 # PENDING is the reviewer's own draft, not yet submitted —
                 # nothing to notify anyone about until it's submitted.
-                if (r.get("state") or "").upper() != "PENDING"
+                if r.get("id") and (r.get("state") or "").upper() != "PENDING"
             )
             if len(reviews) < _COMMENTS_PAGE_SIZE:
                 break
@@ -737,7 +782,7 @@ class GitHubAdapter(BaseAdapter):
         page = 1
         while True:
             review_comments = await self._get(
-                f"/repos/{owner}/{repo}/pulls/{number}/comments",
+                f"/repos/{quote_path_segment(owner)}/{quote_path_segment(repo)}/pulls/{number}/comments",
                 {"per_page": _COMMENTS_PAGE_SIZE, "page": page},
             )
             if not isinstance(review_comments, list) or not review_comments:
@@ -747,7 +792,7 @@ class GitHubAdapter(BaseAdapter):
                     c, self._prefix, f"{owner}/{repo}", subject,
                     segment="pull-comments",
                 )
-                for c in review_comments
+                for c in conform(review_comments, [_COMMENT]) if c.get("id")
             )
             if len(review_comments) < _COMMENTS_PAGE_SIZE:
                 break
@@ -758,7 +803,7 @@ class GitHubAdapter(BaseAdapter):
     async def _issue_ref_for_notification(self, notification_id: str) -> str:
         """Resolve a notification thread ID to its ``owner/repo#N`` subject."""
         data = await self._get(f"/notifications/threads/{notification_id}")
-        subject = (data or {}).get("subject") or {}
+        subject = require(data, _NOTIFICATION, "notification").get("subject") or {}
         subject_url = subject.get("url") or ""
         try:
             return _issue_ref_from_url(subject_url)

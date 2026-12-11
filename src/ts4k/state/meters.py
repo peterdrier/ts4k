@@ -23,6 +23,8 @@ import os
 from pathlib import Path
 from typing import Any
 
+from ts4k.state._lock import locked
+
 _CONFIG_DIR = Path(os.environ.get("TS4K_CONFIG_DIR", "~/.config/ts4k")).expanduser()
 _METERS_FILE = _CONFIG_DIR / "meters.json"
 
@@ -40,6 +42,7 @@ def _load() -> dict[str, list[dict[str, Any]]]:
     return {}
 
 
+@locked(lambda: _METERS_FILE)
 def set_meters(prefix: str, meters: list[dict[str, Any]]) -> None:
     """Store the latest meter snapshot for *prefix*. An empty list clears it."""
     from ts4k.state._io import safe_write_json
