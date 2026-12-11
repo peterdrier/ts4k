@@ -256,6 +256,10 @@ class GcalAdapter(BaseAdapter):
             "location": location,
             "organizer": event.get("organizer", {}).get("email", ""),
             "attendees_summary": f"{len(attendees)} people" if attendees else "",
+            # Addresses for zero-API context; stripped before any output.
+            "_attendees": [
+                a["email"] for a in attendees if a.get("email") and not a.get("resource")
+            ],
             "status": event.get("status", "confirmed"),
             "your_status": your_status,
             "recurring_event_id": f"{self._prefix}:{recurring_id}" if recurring_id else None,

@@ -27,6 +27,10 @@ async def _cmd_contacts_sync(args: argparse.Namespace) -> None:
     print(output)
 
 
+def _cmd_contacts_context(args: argparse.Namespace) -> None:
+    print(commands.contact_context(" ".join(args.who), fmt=args.format or "pipe"))
+
+
 def _cmd_cache(args: argparse.Namespace) -> None:
     action = getattr(args, "action", None)
     if action == "prune":

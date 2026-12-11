@@ -32,6 +32,7 @@ from ts4k.cli.docs import _cmd_help, _cmd_skill
 from ts4k.cli.manage import (
     _cmd_cache,
     _cmd_contacts,
+    _cmd_contacts_context,
     _cmd_contacts_sync,
     _cmd_filter,
     _cmd_manage_async,
@@ -121,7 +122,8 @@ def _build_parser() -> argparse.ArgumentParser:
             "  ts4k get g:18f3a2b1c4d5e6f7       # by native Gmail ID\n"
             "  ts4k g 3 -k work -f json          # ref #3, JSON output\n"
             "  ts4k get 3 --readable             # human-readable body\n"
-            "  ts4k get w:abc123 --media         # download media, print local path"
+            "  ts4k get w:abc123 --media         # download media, print local path\n"
+            "  ts4k get 3 --media 1 --extract    # email attachment 1 + its text"
         ),
         formatter_class=argparse.RawDescriptionHelpFormatter,
     )
@@ -137,9 +139,14 @@ def _build_parser() -> argparse.ArgumentParser:
         help="Explicit body mode (overrides --readable): compact (default) or readable",
     )
     get.add_argument(
-        "--media", action="store_true", default=False,
-        help="Download the message's media file instead of its body; prints "
-             "the local file path (saved under ~/.config/ts4k/media/)",
+        "--media", nargs="?", type=int, const=0, default=None, metavar="N",
+        help="Download the message's media file (email: attachment N, default 0) "
+             "instead of its body; prints the local path (under ~/.config/ts4k/media/)",
+    )
+    get.add_argument(
+        "--extract", action="store_true", default=False,
+        help="With --media: also print the file's text (.txt .csv .ics .md .json "
+             ".docx; .pdf needs pypdf), extracted locally",
     )
     _add_common_args(get)
     get.set_defaults(func=_cmd_get)
@@ -282,7 +289,8 @@ def _build_parser() -> argparse.ArgumentParser:
             "  ts4k c find sarah                 # search by alias or ID\n"
             "  ts4k c list                       # show all contacts\n"
             "  ts4k c sync                       # preview an iCloud address book import\n"
-            "  ts4k c sync --apply               # commit the proposed links"
+            "  ts4k c sync --apply               # commit the proposed links\n"
+            "  ts4k c context sarah              # dossier from cache: ids, counts, threads"
         ),
         formatter_class=argparse.RawDescriptionHelpFormatter,
     )
@@ -315,6 +323,13 @@ def _build_parser() -> argparse.ArgumentParser:
     ct_sync.add_argument("--apply", action="store_true",
                          help="Commit the proposed links to the contact map")
     ct_sync.set_defaults(func=_cmd_contacts_sync)
+
+    ct_ctx = ct_sub.add_parser("context", help="Cross-platform dossier for one contact",
+        description="Identities, per-source message counts, recent threads and last "
+                    "contact date for one person, from the local cache only (no API calls).")
+    ct_ctx.add_argument("who", nargs="+", help="Alias, identifier, address or phone")
+    ct_ctx.add_argument("--format", "-f", default="pipe", help="pipe or json")
+    ct_ctx.set_defaults(func=_cmd_contacts_context)
 
     ct.set_defaults(func=_cmd_contacts)
 
@@ -551,7 +566,8 @@ def _build_parser() -> argparse.ArgumentParser:
             "  ts4k cal week                        # this week's events\n"
             "  ts4k cal next -n 5                   # next 5 events\n"
             "  ts4k cal range --from 2026-03-15 --to 2026-03-20\n"
-            "  ts4k cal event 1                     # detail for ref #1\n"
+            "  ts4k cal event 1                     # detail + attendee context for ref #1\n"
+            "  ts4k cal week --context              # who you'll meet: unread, last thread\n"
             "  ts4k cal setup                       # discover & add calendar sources\n"
             '  ts4k cal create -s gc --title "Mtg" --start 2026-03-12T10:00 --end 2026-03-12T11:00\n'
             "  ts4k cal update 1 --title 'New title'\n"
@@ -561,6 +577,8 @@ def _build_parser() -> argparse.ArgumentParser:
     )
     cal_parser.add_argument("--source", "-s", default=None)
     cal_parser.add_argument("--format", "-f", default="pipe")
+    cal_parser.add_argument("--context", action="store_true",
+                       help="Add per-attendee context from the local cache (no API calls)")
     cal_subs = cal_parser.add_subparsers(dest="cal_cmd")
     cal_parser.set_defaults(func=_cmd_cal)
 
@@ -568,18 +586,24 @@ def _build_parser() -> argparse.ArgumentParser:
     cal_today_p = cal_subs.add_parser("today", help="Today's events")
     cal_today_p.add_argument("--source", "-s", default=None)
     cal_today_p.add_argument("--format", "-f", default="pipe")
+    cal_today_p.add_argument("--context", action="store_true",
+                       help="Add per-attendee context from the local cache (no API calls)")
     cal_today_p.set_defaults(func=_cmd_cal_today)
 
     # cal tomorrow
     cal_tmrw_p = cal_subs.add_parser("tomorrow", help="Tomorrow's events")
     cal_tmrw_p.add_argument("--source", "-s", default=None)
     cal_tmrw_p.add_argument("--format", "-f", default="pipe")
+    cal_tmrw_p.add_argument("--context", action="store_true",
+                       help="Add per-attendee context from the local cache (no API calls)")
     cal_tmrw_p.set_defaults(func=_cmd_cal_tomorrow)
 
     # cal week
     cal_week_p = cal_subs.add_parser("week", help="This week's events")
     cal_week_p.add_argument("--source", "-s", default=None)
     cal_week_p.add_argument("--format", "-f", default="pipe")
+    cal_week_p.add_argument("--context", action="store_true",
+                       help="Add per-attendee context from the local cache (no API calls)")
     cal_week_p.set_defaults(func=_cmd_cal_week)
 
     # cal next
@@ -603,6 +627,8 @@ def _build_parser() -> argparse.ArgumentParser:
     cal_event_p.add_argument("ref", help="Event ref or ID")
     cal_event_p.add_argument("--source", "-s", default=None)
     cal_event_p.add_argument("--format", "-f", default="pipe")
+    cal_event_p.add_argument("--no-context", dest="context", action="store_false",
+                             help="Skip the per-attendee context (on by default)")
     cal_event_p.set_defaults(func=_cmd_cal_event)
 
     # cal setup

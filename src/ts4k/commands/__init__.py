@@ -74,6 +74,7 @@ from ts4k.commands.manage import (
     _format_contact_plan,
     _plan_contact_import,
     _thread_id_for,
+    contact_context,
     manage_cache,
     manage_contacts,
     manage_filters,

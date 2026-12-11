@@ -208,6 +208,7 @@ async def admin(cmd: str) -> str:
     Commands:
       contacts list|link|unlink|find    Cross-platform identity map
       contacts sync [--apply]           Import a CardDAV address book (preview by default)
+      contacts context ALIAS            Dossier from cache: ids, counts, threads
       filter show|add-sender|rm-sender|add-domain|rm-domain|add-pattern|rm-pattern|add-category|rm-category|reset
       cache stats|clear [--source S]    Manage message cache
       preload -s SOURCE [--query Q] [--since 30d] [--bg]
@@ -324,6 +325,7 @@ async def cal(
     from_date: str | None = None,
     to_date: str | None = None,
     format: str = "pipe",
+    context: bool | None = None,
     ctx: Context | None = None,
 ) -> str:
     """Calendar: view events across configured calendar sources (Google Calendar and O365).
@@ -339,15 +341,22 @@ async def cal(
         from_date: Start date for 'range' view (YYYY-MM-DD).
         to_date: End date for 'range' view (YYYY-MM-DD).
         format: Output format — "pipe" (default), "json", or "xml".
+        context: Per-attendee unread/last-thread context from the local cache
+            (no API calls). Default: on for 'event', off for today/tomorrow/week.
     """
     if view == "event" and ref:
         return await commands.cal_event(
             ref_or_id=ref, source=source, fmt=format, ref_table=_refs_for(ctx),
+            context=context is not False,
         )
     elif view == "tomorrow":
-        r = await commands.cal_tomorrow(source=source, fmt=format, ref_table=_refs_for(ctx))
+        r = await commands.cal_tomorrow(
+            source=source, fmt=format, ref_table=_refs_for(ctx), context=bool(context),
+        )
     elif view == "week":
-        r = await commands.cal_week(source=source, fmt=format, ref_table=_refs_for(ctx))
+        r = await commands.cal_week(
+            source=source, fmt=format, ref_table=_refs_for(ctx), context=bool(context),
+        )
     elif view == "next":
         r = await commands.cal_next(source=source, count=count, fmt=format, ref_table=_refs_for(ctx))
     elif view == "range" and from_date and to_date:
@@ -356,7 +365,9 @@ async def cal(
             fmt=format, ref_table=_refs_for(ctx),
         )
     else:  # default: today
-        r = await commands.cal_today(source=source, fmt=format, ref_table=_refs_for(ctx))
+        r = await commands.cal_today(
+            source=source, fmt=format, ref_table=_refs_for(ctx), context=bool(context),
+        )
 
     return r.error if r.error else r.output
 

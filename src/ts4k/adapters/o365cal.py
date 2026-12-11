@@ -297,6 +297,11 @@ class O365CalAdapter(BaseAdapter):
             "location": event.get("location", {}).get("displayName", ""),
             "organizer": event.get("organizer", {}).get("emailAddress", {}).get("address", ""),
             "attendees_summary": f"{len(attendees)} people" if attendees else "",
+            # Addresses for zero-API context; stripped before any output.
+            "_attendees": [
+                a["emailAddress"]["address"] for a in attendees
+                if (a.get("emailAddress") or {}).get("address") and a.get("type") != "resource"
+            ],
             "status": "cancelled" if event.get("isCancelled") else "confirmed",
             "your_status": your_status,
             "recurring_event_id": f"{self._prefix}:{series_master_id}" if series_master_id else None,

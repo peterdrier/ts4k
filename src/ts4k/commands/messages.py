@@ -3,10 +3,12 @@
 from __future__ import annotations
 
 import asyncio
+import inspect
 import json as _json
 import logging
 import shlex
 from datetime import datetime, timedelta, timezone
+from pathlib import Path
 from typing import Any
 
 from ts4k.commands.registry import (
@@ -18,6 +20,7 @@ from ts4k.commands.registry import (
     _resolve_prefixes,
     get_spec,
 )
+from ts4k.core.extract import ExtractError, extract_text
 from ts4k.core.filter import apply_filters
 from ts4k.core.format import (
     collapse_threads,
@@ -621,15 +624,18 @@ async def get_message(
     return CommandResult(output=output, messages_processed=1)
 
 
-async def get_media(id: str, ref_table: RefTable | None = None) -> CommandResult:
+async def get_media(
+    id: str, ref_table: RefTable | None = None, attachment: int = 0,
+    extract: bool = False, fmt: str = "pipe", body_mode: str = "compact",
+) -> CommandResult:
     """Download the media file attached to a message and return its local path.
 
-    Delegates to the adapter's ``download_media()`` (WhatsApp-only for now;
-    other adapters raise ``NotImplementedError``) then relocates whatever
-    it staged into ts4k's own media store under ``~/.config/ts4k/media/``,
-    so callers always get a stable, ts4k-owned path. Nothing here assumes
-    WhatsApp — a future Gmail/O365 attachment adapter can implement
-    ``download_media()`` and this command picks it up unchanged.
+    Delegates to the adapter's ``download_media()`` (WhatsApp, Gmail, O365;
+    others raise ``NotImplementedError``).  Files a bridge staged elsewhere
+    are relocated into ts4k's own media store under ``~/.config/ts4k/media/``,
+    so callers always get a stable, ts4k-owned path.  *attachment* picks an
+    email attachment by index.  With *extract*, the file's text is extracted
+    locally (see ``core/extract.py``) and printed below the path.
     """
     id = _resolve_ref(id, ref_table)
     all_cfg = _ensure_sources()
@@ -646,9 +652,19 @@ async def get_media(id: str, ref_table: RefTable | None = None) -> CommandResult
     if adapter is None:
         return CommandResult(error=f"Source {prefix!r} not available.")
 
+    kwargs: dict[str, int] = {}
+    if attachment:
+        params = inspect.signature(adapter.download_media).parameters
+        if "attachment_index" not in params:
+            return CommandResult(
+                error=f"Source {prefix!r} has one media file per message; "
+                      "drop the attachment index."
+            )
+        kwargs["attachment_index"] = attachment
+
     async with adapter:
         try:
-            result = await adapter.download_media(id)
+            result = await adapter.download_media(id, **kwargs)
         except NotImplementedError:
             return CommandResult(error=f"Source {prefix!r} does not support media download.")
 
@@ -659,8 +675,23 @@ async def get_media(id: str, ref_table: RefTable | None = None) -> CommandResult
     if not src_path:
         return CommandResult(error="Bridge reported success but returned no file path.")
 
-    dest = media.save_media(src_path, id)
-    return CommandResult(output=str(dest))
+    dest = Path(src_path) if media.in_store(src_path) else media.save_media(src_path, id)
+    if not extract:
+        return CommandResult(output=str(dest))
+
+    try:
+        text = extract_text(dest)
+    except ExtractError as exc:
+        return CommandResult(output=f"{dest}\nextract: {exc}")
+    # Headers take the normal normalize path.  The body skips the email
+    # cleanups (signature / reply-chain / unsubscribe stripping), which
+    # would delete document content; extract_text already tidied it.
+    msg = _normalize_message({
+        "id": id, "source": prefix, "from": "", "date": "",
+        "subject": result.get("filename") or dest.name,
+    }, mode=body_mode)
+    msg["body"] = text
+    return CommandResult(output=f"{dest}\n{format_message(msg, fmt=fmt)}")
 
 
 async def get_thread(

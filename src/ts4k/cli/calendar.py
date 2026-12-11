@@ -20,7 +20,7 @@ async def _cmd_cal_today(args: argparse.Namespace) -> None:
     result = await commands.cal_today(
         source=getattr(args, "source", None),
         fmt=getattr(args, "format", "pipe") or "pipe",
-        ref_table=refs,
+        ref_table=refs, context=getattr(args, "context", False),
     )
     refs.save(_refs_path(getattr(args, "key", None)))
     print(result.output)
@@ -32,7 +32,7 @@ async def _cmd_cal_tomorrow(args: argparse.Namespace) -> None:
     result = await commands.cal_tomorrow(
         source=getattr(args, "source", None),
         fmt=getattr(args, "format", "pipe") or "pipe",
-        ref_table=refs,
+        ref_table=refs, context=getattr(args, "context", False),
     )
     refs.save(_refs_path(getattr(args, "key", None)))
     print(result.output)
@@ -44,7 +44,7 @@ async def _cmd_cal_week(args: argparse.Namespace) -> None:
     result = await commands.cal_week(
         source=getattr(args, "source", None),
         fmt=getattr(args, "format", "pipe") or "pipe",
-        ref_table=refs,
+        ref_table=refs, context=getattr(args, "context", False),
     )
     refs.save(_refs_path(getattr(args, "key", None)))
     print(result.output)
@@ -83,7 +83,7 @@ async def _cmd_cal_event(args: argparse.Namespace) -> None:
         ref_or_id=args.ref,
         source=getattr(args, "source", None),
         fmt=getattr(args, "format", "pipe") or "pipe",
-        ref_table=refs,
+        ref_table=refs, context=getattr(args, "context", True),
     )
     print(output)
 

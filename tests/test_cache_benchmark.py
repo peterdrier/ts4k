@@ -128,3 +128,24 @@ def test_overview_under_budget(big_cache):
     assert ms < BUDGET_MS
     assert ms_src < BUDGET_MS
     assert ms_contact < BUDGET_MS
+
+
+@pytest.mark.benchmark
+def test_contact_context_under_budget(big_cache):
+    """Attendee context and dossiers aggregate in SQL, never scan headers in Python."""
+    from ts4k import enrich
+
+    # Heavy (Zipf head) and rare senders, linked and unlinked, plus a miss.
+    attendees = [f"sender{i}@example{i % 40}.com" for i in (0, 1, 2, 5, 17, 59, 300, 1999)]
+    attendees += ["nobody@nowhere.example", "PERSON3"]
+    rows = enrich.attendee_context(attendees)
+    assert rows[0]["who"] == "person0" and rows[0]["count"] > 1000
+    assert rows[0]["last"] and rows[0]["subject"]
+    dossier = enrich.contact_dossier("person1")
+    assert dossier["count"] > 0 and dossier["threads"]
+
+    ms = _best_ms(lambda: enrich.attendee_context(attendees))
+    ms_dossier = _best_ms(lambda: enrich.contact_dossier("person1"))
+    print(f"\n[bench] attendee context (10): {ms:.1f} ms, dossier: {ms_dossier:.1f} ms")
+    assert ms < BUDGET_MS
+    assert ms_dossier < BUDGET_MS

@@ -124,12 +124,14 @@ class BaseAdapter(ABC):
         dicts as returned by :meth:`read_message`).
         """
 
-    async def download_media(self, msg_id: str) -> dict:
+    async def download_media(self, msg_id: str, attachment_index: int = 0) -> dict:
         """Download the media file attached to a message.
 
         Only adapters with a media source need to override this — the
-        default raises, matching the management methods below. Returns
-        ``{"success": bool, "file_path": str | None, "message": str}``.
+        default raises, matching the management methods below. Email
+        adapters take *attachment_index* (position in the message's
+        ``attachments`` list); single-media sources may omit the parameter.
+        Returns ``{"success": bool, "file_path": str | None, "message": str}``.
         On success, *file_path* is wherever the adapter staged the
         downloaded file; the command layer relocates it into ts4k's own
         media store under ``~/.config/ts4k/media/``, so callers must not

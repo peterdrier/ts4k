@@ -596,6 +596,53 @@ class O365Adapter(BaseAdapter):
             "messages": messages,
         }
 
+    async def download_media(self, msg_id: str, attachment_index: int = 0) -> dict:
+        """Download attachment *attachment_index* of a message into the media store.
+
+        Lists attachment metadata (never ``contentBytes``), checks the listed
+        size, then streams ``$value`` with the cap enforced per chunk.
+        Returns the ``BaseAdapter.download_media`` dict; ``file_path`` is
+        already inside ts4k's media store.
+        """
+        from ts4k.state import media
+
+        raw_id = _strip_prefix(msg_id, self.source_prefix)
+        msg_path = f"{self._base_url()}/messages/{quote_path_segment(raw_id)}"
+        data = await self._get(
+            f"{msg_path}/attachments", {"$select": "id,name,size,contentType"}
+        )
+        items = data.get("value", []) if isinstance(data, dict) else []
+        err = media.check_attachment_index(
+            attachment_index, [(a.get("name", ""), a.get("size", 0)) for a in items]
+        )
+        if err:
+            return {"success": False, "file_path": None, "message": err}
+        att = items[attachment_index]
+        if att.get("@odata.type", "").endswith("referenceAttachment"):
+            return {"success": False, "file_path": None,
+                    "message": "attachment is a cloud link; nothing to download"}
+        limit = media.MAX_ATTACHMENT_BYTES
+        if int(att.get("size") or 0) > limit:
+            return {"success": False, "file_path": None,
+                    "message": media.too_large_message(limit)}
+
+        url = f"{msg_path}/attachments/{quote_path_segment(att.get('id', ''))}/$value"
+        client = self._require_client()
+        try:
+            with media.MediaWriter(msg_id, att.get("name", ""), limit) as out:
+                async with client.stream("GET", url) as resp:
+                    resp.raise_for_status()
+                    if int(resp.headers.get("content-length") or 0) > limit:
+                        raise media.AttachmentTooLarge(media.too_large_message(limit))
+                    async for chunk in resp.aiter_bytes():
+                        out.write(chunk)
+        except media.AttachmentTooLarge as exc:
+            return {"success": False, "file_path": None, "message": str(exc)}
+        return {
+            "success": True, "file_path": str(out.path), "message": "",
+            "filename": att.get("name", ""), "mime_type": att.get("contentType", ""),
+        }
+
     # -- Mailbox stats ------------------------------------------------------
 
     _FOLDER_NAMES = {"Inbox", "Sent Items", "Drafts", "Junk Email", "Deleted Items"}

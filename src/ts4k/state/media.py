@@ -13,6 +13,7 @@ import os
 import re
 import shutil
 from pathlib import Path
+from typing import BinaryIO
 
 from ts4k.core.safe import clean_filename, safe_child_path
 
@@ -23,6 +24,12 @@ _MEDIA_DIR = _CONFIG_DIR / "media"
 # drive-letter colons) is mapped to "_" so a crafted message ID can't
 # steer the destination path outside the media directory.
 _UNSAFE_ID_CHARS = re.compile(r"[^A-Za-z0-9._-]")
+
+# Email attachments are fetched by ts4k itself, so their size is ours to
+# bound: checked against the listed size before downloading and again on
+# every chunk written.
+MAX_ATTACHMENT_BYTES = 25 * 1024 * 1024
+_MAX_NAME = 120
 
 
 def media_dir() -> Path:
@@ -47,15 +54,86 @@ def save_media(src_path: str, msg_id: str) -> Path:
     ``w:a_x``), and ``-`` can sit in either part, so the hash of the raw ID
     is what keeps names unique. Returns the absolute destination path.
     """
-    src = Path(src_path)
-    safe_id = _UNSAFE_ID_CHARS.sub("_", msg_id)
-    id_hash = hashlib.sha256(msg_id.encode("utf-8")).hexdigest()[:8]
-    # The filename comes from the bridge (i.e. the sender): ":" would open
-    # an NTFS alternate data stream, bidi overrides disguise the extension.
-    safe_name = clean_filename(src.name)
-    media_root = media_dir()
-    dest = safe_child_path(media_root, f"{safe_id}-{id_hash}-{safe_name}").resolve()
-    shutil.copy2(src, dest)
+    dest = _dest_path(msg_id, Path(src_path).name)
+    shutil.copy2(src_path, dest)
     if os.name != "nt":
         os.chmod(dest, 0o600)
     return dest
+
+
+def _dest_path(msg_id: str, filename: str) -> Path:
+    """The media-store path for *filename* from message *msg_id*."""
+    safe_id = _UNSAFE_ID_CHARS.sub("_", msg_id)
+    id_hash = hashlib.sha256(msg_id.encode("utf-8")).hexdigest()[:8]
+    # The filename comes from the sender: ":" would open an NTFS alternate
+    # data stream, bidi overrides disguise the extension.
+    safe_name = clean_filename(filename)
+    if len(safe_name) > _MAX_NAME:  # keep the extension, stay under MAX_PATH
+        stem, dot, ext = safe_name.rpartition(".")
+        ext = ext[:16] if dot and stem else ""
+        safe_name = safe_name[: _MAX_NAME - len(ext) - 1].rstrip(". ") or "file"
+        safe_name += f".{ext}" if ext else ""
+    return safe_child_path(media_dir(), f"{safe_id}-{id_hash}-{safe_name}").resolve()
+
+
+def in_store(path: str | Path) -> bool:
+    """True if *path* is already a file directly inside the media store."""
+    return Path(path).resolve().parent == media_dir().resolve()
+
+
+class AttachmentTooLarge(ValueError):
+    """A download exceeded its size cap."""
+
+
+class MediaWriter:
+    """Stream an untrusted download into the media store, size-capped.
+
+    Bytes go to a ``.part`` sibling that is renamed into place only once
+    the whole file arrived within *max_bytes*; an oversize or failed
+    download leaves nothing behind.  ``path`` is the final destination.
+    """
+
+    def __init__(
+        self, msg_id: str, filename: str, max_bytes: int = MAX_ATTACHMENT_BYTES
+    ) -> None:
+        self.path = _dest_path(msg_id, filename)
+        self._part = safe_child_path(self.path.parent, self.path.name + ".part")
+        self._max = max_bytes
+        self.size = 0
+        self._fh: BinaryIO | None = None
+
+    def __enter__(self) -> MediaWriter:
+        flags = os.O_WRONLY | os.O_CREAT | os.O_TRUNC | getattr(os, "O_BINARY", 0)
+        self._fh = os.fdopen(os.open(self._part, flags, 0o600), "wb")
+        return self
+
+    def write(self, chunk: bytes) -> None:
+        self.size += len(chunk)
+        if self.size > self._max:
+            raise AttachmentTooLarge(too_large_message(self._max))
+        self._fh.write(chunk)
+
+    def __exit__(self, exc_type, exc, tb) -> None:
+        self._fh.close()
+        if exc_type is not None:
+            self._part.unlink(missing_ok=True)
+            return
+        os.replace(self._part, self.path)
+        if os.name != "nt":
+            os.chmod(self.path, 0o600)
+
+
+def check_attachment_index(index: int, items: list[tuple[str, int]]) -> str | None:
+    """Error text for an out-of-range *index* over ``(name, size)`` items."""
+    if 0 <= index < len(items):
+        return None
+    if not items:
+        return "message has no attachments"
+    listing = ", ".join(
+        f"{i}:{clean_filename(str(name))} ({size}b)" for i, (name, size) in enumerate(items)
+    )
+    return f"attachment {index} out of range; message has {len(items)}: {listing}"
+
+
+def too_large_message(limit: int) -> str:
+    return f"attachment exceeds the {limit // (1024 * 1024)} MB download limit"
