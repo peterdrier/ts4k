@@ -514,11 +514,14 @@ def _apply_context(context: str) -> None:
     """Scope watermarks (plain and keyed) and stats to a context subdirectory.
 
     Sources, contacts, filters and the cache remain in the global config dir.
+    A keyed watermark new to the context starts from the global one.
     """
     from ts4k import state
+    from ts4k.state import keyed_watermarks
 
     base = state.get_config_dir().path
     state.StateContext(base / "contexts" / context).apply(state.CONTEXT_SCOPED)
+    keyed_watermarks._SEED_DIR = base
 
 
 # ---------------------------------------------------------------------------
