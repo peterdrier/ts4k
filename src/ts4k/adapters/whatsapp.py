@@ -128,6 +128,20 @@ def with_bot_prefix(text: str) -> str:
 # Response parsers
 # ---------------------------------------------------------------------------
 
+def _chat_label(chat_jid: str, chat_name: str | None) -> str:
+    """The chat's name; broadcast pseudo-chats are never named after a poster."""
+    if chat_jid.endswith("@broadcast"):
+        return "Status Updates" if chat_jid == "status@broadcast" else "Broadcast List"
+    return chat_name or ""
+
+
+def _is_name(value: str | None) -> bool:
+    """False for empty values, bridge placeholders, phone numbers and JIDs."""
+    return bool(value) and value not in ("Me", "System") and not re.fullmatch(
+        r"[0-9\s+\-().]*|.*@.*", value
+    )
+
+
 def _wa_msg_to_dict(msg: dict, prefix: str) -> dict:
     """Convert a structured message dict from upstream to ts4k format."""
     ts_raw = msg.get("timestamp", "")
@@ -137,6 +151,9 @@ def _wa_msg_to_dict(msg: dict, prefix: str) -> dict:
     sender_jid = msg.get("sender_jid") or ""
     sender_name = msg.get("sender_name") or ""
     is_from_me = msg.get("is_from_me", False)
+    chat_jid = msg.get("chat_jid") or ""
+    chat_name = _chat_label(chat_jid, msg.get("chat_name"))
+    alias = None
 
     # Upstream MCP resolves most names via its SQLite DB.
     # Fallback: ts4k contacts map, then chat_name for 1:1 chats, then raw JID.
@@ -150,11 +167,28 @@ def _wa_msg_to_dict(msg: dict, prefix: str) -> dict:
         else:
             sender_name = sender_jid
 
+    if is_from_me:
+        sender_name = "Me"
+    elif chat_jid.endswith("@g.us") and sender_jid.split("@")[0] == chat_jid.split("@")[0]:
+        # A system notice authored by the group itself, so a name on the
+        # sender is the group's.  If the chat is called something else, the
+        # two arrived swapped: that "chat name" is the member.
+        group = msg.get("sender_name")
+        if _is_name(group) and _is_name(chat_name) and group != chat_name:
+            sender_name, chat_name = chat_name, group
+        else:
+            sender_name = "System"
+    elif (chat_jid.endswith(("@s.whatsapp.net", "@lid"))
+          and not alias and _is_name(chat_name)):
+        # In a 1-1 chat the other party is the chat.  The bridge's sender
+        # lookup can return an unrelated label.
+        sender_name = chat_name
+
     result: dict[str, Any] = {
         "id": f"{prefix}:{msg.get('id', '')}",
         "source": prefix,
         "from": sender_name,
-        "subject": msg.get("chat_name") or "",
+        "subject": chat_name,
         "date": ts_iso,
         "body": msg.get("content") or "",
         "is_from_me": is_from_me,
@@ -162,10 +196,10 @@ def _wa_msg_to_dict(msg: dict, prefix: str) -> dict:
 
     if sender_jid:
         result["sender_jid"] = sender_jid
-    if msg.get("chat_name"):
-        result["chat_name"] = msg["chat_name"]
-    if msg.get("chat_jid"):
-        result["chat_jid"] = msg["chat_jid"]
+    if chat_name:
+        result["chat_name"] = chat_name
+    if chat_jid:
+        result["chat_jid"] = chat_jid
     if msg.get("media_type"):
         result["media_type"] = msg["media_type"]
 
@@ -217,8 +251,8 @@ def parse_list_chats_response(text: str, prefix: str) -> list[dict]:
             "id": f"{prefix}:{jid}",
             "raw_id": jid,
             "source": prefix,
-            "from": chat.get("name") or jid,
-            "subject": chat.get("name") or jid,
+            "from": _chat_label(jid, chat.get("name")) or jid,
+            "subject": _chat_label(jid, chat.get("name")) or jid,
             "date": ts_iso,
             "body": chat.get("last_message") or "",
             "is_group": jid.endswith("@g.us"),
@@ -245,7 +279,7 @@ def parse_message_context_response(text: str, prefix: str) -> dict:
 
     return {
         "thread_id": f"{prefix}:{target.get('chat_jid', '')}",
-        "subject": target.get("chat_name", ""),
+        "subject": messages[len(before)]["subject"],
         "message_count": len(messages),
         "messages": messages,
     }
