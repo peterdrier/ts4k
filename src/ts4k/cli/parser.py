@@ -121,7 +121,8 @@ def _build_parser() -> argparse.ArgumentParser:
             "  ts4k get g:18f3a2b1c4d5e6f7       # by native Gmail ID\n"
             "  ts4k g 3 -k work -f json          # ref #3, JSON output\n"
             "  ts4k get 3 --readable             # human-readable body\n"
-            "  ts4k get w:abc123 --media         # download media, print local path"
+            "  ts4k get w:abc123 --media         # download media, print local path\n"
+            "  ts4k get 3 --media 1 --extract    # email attachment 1 + its text"
         ),
         formatter_class=argparse.RawDescriptionHelpFormatter,
     )
@@ -137,9 +138,14 @@ def _build_parser() -> argparse.ArgumentParser:
         help="Explicit body mode (overrides --readable): compact (default) or readable",
     )
     get.add_argument(
-        "--media", action="store_true", default=False,
-        help="Download the message's media file instead of its body; prints "
-             "the local file path (saved under ~/.config/ts4k/media/)",
+        "--media", nargs="?", type=int, const=0, default=None, metavar="N",
+        help="Download the message's media file (email: attachment N, default 0) "
+             "instead of its body; prints the local path (under ~/.config/ts4k/media/)",
+    )
+    get.add_argument(
+        "--extract", action="store_true", default=False,
+        help="With --media: also print the file's text (.txt .csv .ics .md .json "
+             ".docx; .pdf needs pypdf), extracted locally",
     )
     _add_common_args(get)
     get.set_defaults(func=_cmd_get)

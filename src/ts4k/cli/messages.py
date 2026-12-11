@@ -51,16 +51,24 @@ async def _cmd_get(args: argparse.Namespace) -> None:
             print(f"Ref {msg_id} not found in {label}.{hint}")
             sys.exit(1)
         msg_id = resolved
-    if getattr(args, "media", False):
-        result = await commands.get_media(id=msg_id)
+    body_mode = getattr(args, "body_mode", None) or (
+        "readable" if getattr(args, "readable", False) else "compact"
+    )
+    media = getattr(args, "media", None)
+    if media is not None and media is not False:
+        result = await commands.get_media(
+            id=msg_id, attachment=0 if media is True else int(media),
+            extract=getattr(args, "extract", False),
+            fmt=getattr(args, "format", "pipe") or "pipe", body_mode=body_mode,
+        )
         if result.error:
             print(result.error)
             sys.exit(1)
         print(result.output)
         return
-    body_mode = getattr(args, "body_mode", None) or (
-        "readable" if getattr(args, "readable", False) else "compact"
-    )
+    if getattr(args, "extract", False):
+        print("--extract needs --media")
+        sys.exit(1)
     result = await commands.get_message(
         id=msg_id,
         fmt=getattr(args, "format", "pipe") or "pipe",

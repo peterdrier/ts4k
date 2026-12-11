@@ -163,27 +163,29 @@ def _extract_attachments(payload: dict) -> list[dict]:
     """Extract attachment metadata from a Gmail API payload tree.
 
     Returns a list of dicts with ``filename``, ``mime_type``, ``size``.
-    Skips inline parts (no filename).
+    Skips inline parts (no filename).  List position is the attachment
+    index ``download_media`` takes.
     """
-    attachments: list[dict] = []
-    parts = payload.get("parts", [])
+    return [
+        {
+            "filename": part.get("filename", ""),
+            "mime_type": part.get("mimeType", ""),
+            "size": part.get("body", {}).get("size", 0),
+        }
+        for part in _attachment_parts(payload)
+    ]
 
-    for part in parts:
-        filename = part.get("filename", "")
-        if filename:
-            body = part.get("body", {})
-            attachments.append(
-                {
-                    "filename": filename,
-                    "mime_type": part.get("mimeType", ""),
-                    "size": body.get("size", 0),
-                }
-            )
+
+def _attachment_parts(payload: dict) -> list[dict]:
+    """Raw payload parts that carry a filename, depth-first."""
+    found: list[dict] = []
+    for part in payload.get("parts", []):
+        if part.get("filename", ""):
+            found.append(part)
         # Recurse into nested multipart.
         if "multipart" in part.get("mimeType", ""):
-            attachments.extend(_extract_attachments(part))
-
-    return attachments
+            found.extend(_attachment_parts(part))
+    return found
 
 
 def _internal_date_to_iso(internal_date: str | int | None) -> str:
@@ -638,6 +640,60 @@ class GmailAdapter(BaseAdapter):
             ).execute()
         )
         return _thread_to_dict(thread, self._prefix)
+
+    async def download_media(self, msg_id: str, attachment_index: int = 0) -> dict:
+        """Download attachment *attachment_index* of a message into the media store.
+
+        Order matches the ``attachments`` list of :meth:`read_message`.  The
+        listed size is checked before any bytes are fetched and the decoded
+        size again while writing.  Returns the ``BaseAdapter.download_media``
+        dict; ``file_path`` is already inside ts4k's media store.
+        """
+        from ts4k.core.safe import quote_path_segment
+        from ts4k.state import media
+
+        service = self._require_service()
+        raw_id = self._strip_prefix(msg_id)
+        # The client library encodes path params but passes "." / ".." on.
+        quote_path_segment(raw_id)
+
+        msg = await asyncio.to_thread(
+            lambda: service.users().messages().get(
+                userId="me", id=raw_id, format="full",
+            ).execute()
+        )
+        parts = _attachment_parts(msg.get("payload", {}))
+        err = media.check_attachment_index(attachment_index, [
+            (p.get("filename", ""), p.get("body", {}).get("size", 0)) for p in parts
+        ])
+        if err:
+            return {"success": False, "file_path": None, "message": err}
+        part = parts[attachment_index]
+        body = part.get("body", {})
+        limit = media.MAX_ATTACHMENT_BYTES
+        if int(body.get("size") or 0) > limit:
+            return {"success": False, "file_path": None,
+                    "message": media.too_large_message(limit)}
+
+        data = body.get("data")
+        if not data:
+            attachment_id = body.get("attachmentId", "")
+            quote_path_segment(attachment_id)
+            fetched = await asyncio.to_thread(
+                lambda: service.users().messages().attachments().get(
+                    userId="me", messageId=raw_id, id=attachment_id,
+                ).execute()
+            )
+            data = fetched.get("data", "")
+        try:
+            with media.MediaWriter(msg_id, part.get("filename", ""), limit) as out:
+                out.write(base64.urlsafe_b64decode(data))
+        except media.AttachmentTooLarge as exc:
+            return {"success": False, "file_path": None, "message": str(exc)}
+        return {
+            "success": True, "file_path": str(out.path), "message": "",
+            "filename": part.get("filename", ""), "mime_type": part.get("mimeType", ""),
+        }
 
     # -- Mailbox stats -------------------------------------------------------
 

@@ -227,7 +227,7 @@ def skill_reference(level: str = "basic") -> str:
         "Never ask the user to listen. [voice — transcript unavailable] means no text exists.\n"
         "WhatsApp images are auto-captioned/OCR'd: body carries [image: caption | text: OCR]. "
         "Never say you can't see images. [image — enrichment pending] means processing, not "
-        "missing. get REF --media downloads the file and prints its local path.\n"
+        "missing. get REF --media [N] [--extract] saves the file (email: attachment N; --extract adds its text), prints its path.\n"
         "Do NOT pipe through head/grep/awk. Use built-in flags instead:\n"
         "  Limit results: -n 20 (not | head). Search: list -q \"name\" (not | grep).\n"
         "  One call: whatsnew KEY -n 50 (not per-source calls).\n"

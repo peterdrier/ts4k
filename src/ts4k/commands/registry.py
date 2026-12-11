@@ -340,7 +340,8 @@ def _health_none(prefix: str, cfg: dict[str, Any]) -> TokenHealth:
 _SPECS: tuple[ProviderSpec, ...] = (
     ProviderSpec(
         "gmail", "Gmail", GmailAdapter, _make_gmail, _health_google,
-        messaging=True, cacheable=True, manage=True, draft=True, thread_ops=True,
+        messaging=True, cacheable=True, manage=True, draft=True, media=True,
+        thread_ops=True,
     ),
     ProviderSpec(
         "whatsapp", "WhatsApp", WhatsAppAdapter, _make_whatsapp, _health_whatsapp,
@@ -349,7 +350,7 @@ _SPECS: tuple[ProviderSpec, ...] = (
     ProviderSpec(
         "o365", "O365", O365Adapter, _make_o365, _health_microsoft,
         aliases=("outlook", "office", "365"),
-        messaging=True, cacheable=True, manage=True, draft=True,
+        messaging=True, cacheable=True, manage=True, draft=True, media=True,
     ),
     ProviderSpec(
         "github", "GitHub", GitHubAdapter, _make_github, _health_github,
