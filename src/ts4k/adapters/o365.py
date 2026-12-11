@@ -40,12 +40,15 @@ from pathlib import Path
 from typing import Any
 from urllib.parse import unquote, urlsplit
 
+from ts4k.core.normalize import utc_date
 from ts4k.core.safe import (
+    conform,
     ensure_same_origin,
     escape_kql,
     escape_odata_string,
     odata_datetime,
     quote_path_segment,
+    require,
     search_term,
 )
 
@@ -133,6 +136,22 @@ class O365AdapterConfig:
 # ---------------------------------------------------------------------------
 
 
+# Expected shapes of API payloads (see ``core.safe.conform``).
+_ADDRESS = {"name": str, "address": str}
+_RECIPIENT = {"emailAddress": _ADDRESS, **_ADDRESS}
+_MESSAGE = {
+    "id": str, "conversationId": str, "subject": str, "bodyPreview": str,
+    "receivedDateTime": utc_date, "internetMessageId": str,
+    "from": _RECIPIENT, "toRecipients": [_RECIPIENT], "ccRecipients": [_RECIPIENT],
+    "body": lambda v: v if isinstance(v, str) else conform(v, {"content": str}),
+}
+
+
+def _next_link(data: Any) -> str | None:
+    link = data.get("@odata.nextLink") if isinstance(data, dict) else None
+    return link if isinstance(link, str) else None
+
+
 def _format_email_address(ea: dict) -> str:
     """Format ``{"name": "...", "address": "..."}`` as ``"Name <addr>"``."""
     name = ea.get("name", "")
@@ -164,12 +183,11 @@ def _list_response_to_dicts(data: dict | list, prefix: str) -> list[dict]:
     Accepts ``{"value": [...]}`` wrapping or a bare array ``[...]``.
     """
     items = data.get("value", data) if isinstance(data, dict) else data
-    if not isinstance(items, list):
-        return []
-
     results: list[dict] = []
-    for msg in items:
+    for msg in conform(items, [_MESSAGE]) or []:
         raw_id = msg.get("id", "")
+        if not raw_id:
+            continue
         conv_id = msg.get("conversationId", "")
 
         results.append({
@@ -194,8 +212,9 @@ def _message_to_dict(data: dict, prefix: str) -> dict:
         return {}
 
     # Handle wrapped responses (sometimes {"value": {...}})
-    if "value" in data and isinstance(data["value"], dict):
+    if isinstance(data, dict) and isinstance(data.get("value"), dict):
         data = data["value"]
+    data = require(data, _MESSAGE, "message")
 
     raw_id = data.get("id", "")
     conv_id = data.get("conversationId", "")
@@ -408,8 +427,8 @@ class O365Adapter(BaseAdapter):
         are collected or the server runs out of pages."""
         extra: list[dict] = []
         client = self._require_client()
-        while needed > 0 and isinstance(data, dict):
-            next_link = data.get("@odata.nextLink")
+        while needed > 0:
+            next_link = _next_link(data)
             if not next_link:
                 break
             ensure_same_origin(next_link, _GRAPH_ORIGIN)
@@ -468,7 +487,7 @@ class O365Adapter(BaseAdapter):
             # $orderby instead returns oldest-first and small $top values
             # truncate to the wrong end.
             sender_filter = _build_sender_filter(sender)
-            if sender_filter and not query:
+            if sender_filter and not query and not domain:
                 params["$filter"] = (
                     f"receivedDateTime ge 1900-01-01T00:00:00Z and {sender_filter}"
                 )
@@ -492,6 +511,10 @@ class O365Adapter(BaseAdapter):
                 )
             elif query:
                 params["$search"] = f'"{escape_kql(query)}"'
+            elif sender and domain_search:
+                # $filter can't ride along with $search; the sender implies
+                # the narrower search.
+                params["$search"] = f'"from:{escape_kql(search_term(sender, "sender"))}"'
             elif domain_search:
                 params["$search"] = domain_search
 
@@ -514,8 +537,8 @@ class O365Adapter(BaseAdapter):
             results.sort(key=lambda m: m.get("date", ""), reverse=True)
 
         # Pagination: prefer @odata.nextLink, fall back to $skip offset
-        next_link = data.get("@odata.nextLink") if isinstance(data, dict) else None
-        if next_link:
+        next_link = _next_link(data)
+        if next_link and results:
             results[-1]["_next_page_token"] = next_link
         elif results and len(results) == count and not use_next_link:
             next_offset = int(page_token or 0) + len(results)
@@ -532,7 +555,10 @@ class O365Adapter(BaseAdapter):
         data = await self._get(
             f"{self._base_url()}/messages/{quote_path_segment(raw_id)}", params
         )
-        return _message_to_dict(data, self.source_prefix)
+        message = _message_to_dict(data, self.source_prefix)
+        if not message.get("raw_id"):
+            raise ValueError("malformed message response")
+        return message
 
     async def read_thread(self, thread_id: str) -> dict:
         """Read an O365 conversation by conversationId.
@@ -556,10 +582,10 @@ class O365Adapter(BaseAdapter):
         )
 
         items = data.get("value", data) if isinstance(data, dict) else data
-        if not isinstance(items, list):
-            items = []
-
-        messages = [_message_to_dict(m, self.source_prefix) for m in items]
+        messages = [
+            _message_to_dict(m, self.source_prefix)
+            for m in conform(items, [_MESSAGE]) or [] if m.get("id")
+        ]
         messages.sort(key=lambda m: m.get("date", ""))
         subject = messages[0].get("subject", "") if messages else ""
 
@@ -583,7 +609,7 @@ class O365Adapter(BaseAdapter):
 
         items = data.get("value", []) if isinstance(data, dict) else []
         labels = []
-        for folder in items:
+        for folder in conform(items, [{"displayName": str}]) or []:
             name = folder.get("displayName", "")
             if name in self._FOLDER_NAMES:
                 labels.append({

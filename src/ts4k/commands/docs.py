@@ -66,7 +66,7 @@ def llm_help() -> str:
 def _append_commands(lines: list[str]) -> None:
     """Append command reference to lines."""
     lines.append("COMMANDS:")
-    lines.append("  ts4k list [--since T] [-q Q] [--source S] [-n N] [-k K] [--from ADDR] [--domain D] [--threads]  Search messages (all filters stack)")
+    lines.append("  ts4k list [--since T] [-q Q] [--source S] [-n N] [-k K] [--from ADDR] [--domain D] [--threads] [--offline]  Search messages (all filters stack; --offline = cache only)")
     lines.append("  ts4k whatsnew KEY [--source S] [-n N]            Check new (keyed watermarks)")
     lines.append("  ts4k get [-k KEY] ID                            Read single message body")
     lines.append("  ts4k thread [-k KEY] TID                        Read thread/conversation")
@@ -178,6 +178,7 @@ def skill_reference(level: str = "basic") -> str:
             "filter show|add-sender|rm-sender|add-domain|rm-domain|add-pattern|rm-pattern|add-category|rm-category|skip-groups|reset\n"
             "  GitHub categories: ci|review|mention|assignment|dependabot|release\n"
             "cache stats|clear [--source S] [--stale]|Manage cache\n"
+            "cache prune [--max-age-days N] [--max-bytes N]|Trim cache\n"
             "manage actions: archive, unarchive, label, unlabel, read, unread, trash, move, list-labels\n"
             "  manage archive 1,2,3|Batch archive by ref\n"
             "  manage label 5 --label llm-garbage|Add label by ref\n"
@@ -194,7 +195,7 @@ def skill_reference(level: str = "basic") -> str:
         )
     return (
         "ts4k \u2014 token-efficient messaging gateway\n"
-        "list [--since T] [-q Q] [--source S] [-n N] [-k KEY] [--from ADDR] [--domain D] [--threads]|Search messages (all filters stack; --threads collapses to one row per thread)\n"
+        "list [--since T] [-q Q] [--source S] [-n N] [-k KEY] [--from ADDR] [--domain D] [--threads] [--offline]|Search messages (all filters stack; --threads: one row per thread; --offline: cache only)\n"
         "whatsnew KEY [-n N] [--source S]|New msgs since last check (all sources unless --source)\n"
         "get REF [-k KEY]|Read message. get 3 (list ref) | get 7 -k life (whatsnew/list -k ref) | get g:abc123 (native ID, no -k). No --source on get.\n"
         "thread [-k KEY] REF|Read thread (e.g. thread 5)\n"

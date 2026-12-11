@@ -13,7 +13,8 @@ import httpx
 
 from ts4k.adapters.base import BaseAdapter
 from ts4k.core.levels import AccessLevel, check_level, parse_level, scopes_for
-from ts4k.core.safe import ensure_same_origin, quote_path_segment
+from ts4k.core.normalize import utc_date
+from ts4k.core.safe import conform, ensure_same_origin, quote_path_segment, require
 from ts4k.core.tz import to_utc_iso
 
 logger = logging.getLogger(__name__)
@@ -60,6 +61,23 @@ def graph_recurrence_to_human(recurrence: dict | None) -> str:
     elif rtype in ("absoluteYearly", "relativeYearly"):
         return f"{prefix}yearly" if prefix else "yearly"
     return "recurring"
+
+
+# Expected shapes of API payloads (see ``core.safe.conform``).
+_ADDRESS = {"name": str, "address": str}
+_TIME = {"dateTime": str, "timeZone": str}
+_EVENT = {
+    "id": str, "subject": str, "seriesMasterId": str,
+    "createdDateTime": utc_date, "lastModifiedDateTime": utc_date,
+    "start": _TIME, "end": _TIME,
+    "location": {"displayName": str},
+    "organizer": {"emailAddress": _ADDRESS},
+    "responseStatus": {"response": str},
+    "attendees": [{"emailAddress": _ADDRESS, "status": {"response": str}}],
+    "body": {"content": str},
+    "onlineMeeting": {"joinUrl": str},
+    "recurrence": {"pattern": {"type": str, "interval": int, "daysOfWeek": [str]}},
+}
 
 
 @dataclass
@@ -230,7 +248,10 @@ class O365CalAdapter(BaseAdapter):
                     f"{self._calendar_path()}/calendarView", params, headers=headers,
                 )
 
-            raw_events.extend(data.get("value", []))
+            data = require(data, {"@odata.nextLink": str}, "event list")
+            raw_events.extend(
+                e for e in conform(data.get("value"), [_EVENT]) or [] if e.get("id")
+            )
             next_link = data.get("@odata.nextLink")
             if not next_link:
                 break
@@ -239,7 +260,10 @@ class O365CalAdapter(BaseAdapter):
 
     def _normalize_event(self, event: dict) -> dict:
         """Convert a Graph API event to ts4k normalized dict."""
-        all_day = event.get("isAllDay", False)
+        event = require(event, _EVENT, "event")
+        if not event.get("id"):
+            raise ValueError("malformed event response")
+        all_day = bool(event.get("isAllDay", False))
 
         start_raw = event.get("start", {})
         end_raw = event.get("end", {})
@@ -292,6 +316,7 @@ class O365CalAdapter(BaseAdapter):
         raw_id = self._strip_prefix(event_id)
         event = await self._get(f"/me/events/{quote_path_segment(raw_id)}", headers=_UTC_PREFER)
 
+        event = require(event, _EVENT, "event")
         base = self._normalize_event(event)
 
         attendees_full = []
@@ -334,13 +359,17 @@ class O365CalAdapter(BaseAdapter):
         while True:
             if next_link:
                 client = self._require_client()
+                ensure_same_origin(next_link, "https://graph.microsoft.com")
                 resp = await client.get(next_link)
                 resp.raise_for_status()
                 data = resp.json()
             else:
                 data = await self._get("/me/calendars")
 
-            for cal in data.get("value", []):
+            data = require(data, {"@odata.nextLink": str}, "calendar list")
+            for cal in conform(data.get("value"), [{"id": str, "name": str}]) or []:
+                if not cal.get("id"):
+                    continue
                 calendars.append({
                     "id": cal["id"],
                     "summary": cal.get("name", cal["id"]),

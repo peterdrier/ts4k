@@ -40,6 +40,8 @@ from mcp.client.streamable_http import streamablehttp_client
 
 from ts4k.adapters import wa_bridge_auth
 from ts4k.adapters.base import BaseAdapter
+from ts4k.core.normalize import utc_date
+from ts4k.core.safe import conform
 
 logger = logging.getLogger(__name__)
 
@@ -142,6 +144,18 @@ def _is_name(value: str | None) -> bool:
     )
 
 
+# Expected shape of bridge payloads (see ``core.safe.conform``).
+_PAYLOAD: dict = {
+    "id": str, "jid": str, "name": str, "content": str, "last_message": str,
+    "sender_jid": str, "sender_name": str, "chat_name": str, "chat_jid": str,
+    "media_type": str, "file_path": str,
+    "timestamp": utc_date, "last_message_time": utc_date,
+}
+_PAYLOAD["before"] = _PAYLOAD["after"] = [_PAYLOAD]
+# "message" is a message in a context reply, plain text in a status reply.
+_PAYLOAD["message"] = lambda v: v if isinstance(v, str) else conform(v, _PAYLOAD)
+
+
 def _wa_msg_to_dict(msg: dict, prefix: str) -> dict:
     """Convert a structured message dict from upstream to ts4k format."""
     ts_raw = msg.get("timestamp", "")
@@ -209,7 +223,7 @@ def _wa_msg_to_dict(msg: dict, prefix: str) -> dict:
 def parse_list_messages_response(text: str, prefix: str) -> list[dict]:
     """Parse structured JSON dicts from whatsapp-mcp list_messages."""
     items = _parse_ndjson(text)
-    return [_wa_msg_to_dict(msg, prefix) for msg in items]
+    return [_wa_msg_to_dict(msg, prefix) for msg in items if msg.get("id")]
 
 
 def _parse_ndjson(text: str) -> list[dict]:
@@ -231,7 +245,7 @@ def _parse_ndjson(text: str) -> list[dict]:
                 items.append(obj)
         except json.JSONDecodeError:
             continue
-    return items
+    return conform(items, [_PAYLOAD])
 
 
 def parse_list_chats_response(text: str, prefix: str) -> list[dict]:
@@ -244,6 +258,8 @@ def parse_list_chats_response(text: str, prefix: str) -> list[dict]:
     results: list[dict] = []
     for chat in data:
         jid = chat.get("jid", "")
+        if not jid:
+            continue
         ts_raw = chat.get("last_message_time", "")
         ts_iso = ts_raw.replace(" ", "T", 1) if ts_raw and "T" not in ts_raw else ts_raw
 
@@ -269,13 +285,17 @@ def parse_message_context_response(text: str, prefix: str) -> dict:
         return {}
     data = items[0]
 
-    target = data.get("message", {})
+    target = data.get("message")
+    if not isinstance(target, dict) or not target.get("id"):
+        logger.warning("Message context response has no message")
+        return {}
     before = data.get("before", [])
     after = data.get("after", [])
 
     messages = [_wa_msg_to_dict(m, prefix) for m in reversed(before)]
     messages.append(_wa_msg_to_dict(target, prefix))
     messages.extend(_wa_msg_to_dict(m, prefix) for m in after)
+    messages = [m for m in messages if m["id"] != f"{prefix}:"]
 
     return {
         "thread_id": f"{prefix}:{target.get('chat_jid', '')}",
@@ -467,6 +487,8 @@ class WhatsAppAdapter(BaseAdapter):
         sender: str | None = None,
         domain: str | None = None,
     ) -> list[dict]:
+        if page_token:
+            raise ValueError(f"WhatsApp listings don't paginate: {page_token!r}")
         if query and query.startswith("chat:"):
             # Direct chat JID query
             chat_jid = query[5:]
@@ -527,7 +549,7 @@ class WhatsAppAdapter(BaseAdapter):
             try:
                 chat_data = json.loads(chat_text)
                 chat_name = chat_data.get("name", raw_id)
-            except json.JSONDecodeError:
+            except (json.JSONDecodeError, AttributeError):
                 chat_name = raw_id
 
             return {
@@ -543,7 +565,10 @@ class WhatsAppAdapter(BaseAdapter):
             "before": 10,
             "after": 10,
         })
-        return parse_message_context_response(text, self.source_prefix)
+        context = parse_message_context_response(text, self.source_prefix)
+        if not context:
+            raise RuntimeError(f"Message not found: {thread_id}")
+        return context
 
     async def download_media(self, msg_id: str) -> dict:
         """Download the media file attached to a WhatsApp message.

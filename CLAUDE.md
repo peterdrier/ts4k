@@ -25,16 +25,17 @@ Read `docs/rip/ts4k-rip.md` for the RIP (Rapid Implementation Plan) — the cons
 - **Adapters** wrap platform APIs (direct Google API for Gmail, Microsoft Graph for O365, WhatsApp MCP bridge). ts4k does not reimplement platform protocols.
 - **Normalize → Filter → Format** pipeline processes every message before output.
 - **Output formats**: pipe-delimited for listings, mini XML for message bodies. Optimized for LLM token efficiency.
-- **State**: JSON files (watermarks, contact identity map, filter config). Git-friendly, human-readable.
+- **State**: JSON files (watermarks, contact identity map, filter config); SQLite + FTS5 message cache.
 - **Three modes**: CLI (`ts4k whatsnew`), MCP server, and Skill (thin Claude Code stub calling `ts4k skill`).
 
 ## Tech Stack
 
-- Python (3.12+ per ADR-1)
-- Official Python MCP SDK for server mode
+- Python 3.12+ (ADR-1)
+- Official Python MCP SDK, pinned `<2` (2.x blockers in `todos.md`)
 - html2text / beautifulsoup4 for HTML processing
-- JSON state files in `~/.config/ts4k/`
-- pip-installable with CLI + MCP server entry points
+- State in `~/.config/ts4k/`: JSON files (cross-process locked) and a SQLite + FTS5 message cache
+- pip-installable with `ts4k` and `ts4k-mcp` entry points
+- `ruff check .` and `pytest -q` must pass
 
 ## Key Design Rules
 
@@ -55,33 +56,27 @@ Read `docs/rip/ts4k-rip.md` for the RIP (Rapid Implementation Plan) — the cons
 4. **Phase 4**: Overview + Bulk — Overview drill-down, background tasks, cache, resumable batch
 5. **Phase 5**: Send + Docker + Release — Send/draft, Docker template, PyPI, docs, public release
 
-## Repository Layout (planned)
+## Repository Layout
 
 ```
-ts4k/
-├── docs/
-│   └── plan-v1.md          # Full project plan
-├── src/ts4k/
-│   ├── __init__.py
-│   ├── cli.py               # CLI entry point
-│   ├── server.py            # MCP server entry point
-│   ├── core/
-│   │   ├── normalize.py     # HTML stripping, reply chain dedup, whitespace collapse
-│   │   ├── filter.py        # Skip lists, category filters, trivial message filter
-│   │   └── format.py        # Pipe-delimited, mini XML, mixed output
-│   ├── adapters/
-│   │   ├── base.py          # BaseAdapter interface
-│   │   ├── gmail.py         # Gmail adapter (direct Google API)
-│   │   ├── o365.py          # O365 adapter (direct Microsoft Graph API)
-│   │   └── whatsapp.py      # WhatsApp adapter (MCP bridge)
-│   └── state/
-│       ├── watermarks.py    # Per-platform processing timestamps
-│       ├── contacts.py      # Cross-platform identity map
-│       └── config.py        # Filter config, skip lists
-├── tests/
-├── pyproject.toml
-└── README.md
+src/ts4k/
+├── cli/                # parser.py (argparse + main), one module per command group
+├── commands/           # Command logic shared by CLI, MCP, skill
+│   ├── registry.py     # ProviderSpec: names, aliases, capability flags, factories
+│   └── docs.py         # `ts4k skill` / agent help text
+├── adapters/           # base.py + gmail, o365, whatsapp, github, http, gcal, o365cal, caldav_cal, carddav
+├── auth/               # google, microsoft, caldav, token health
+├── core/               # normalize, filter, format, levels, tz, safe (input escaping/sanitising)
+├── state/              # StateContext (paths), cache.py (SQLite), JSON stores, _lock.py, _io.py
+├── offline.py          # overview, list --offline, cache prune
+├── server.py           # MCP server (stdio, authenticated HTTP)
+└── _patchable.py       # Lets tests patch ts4k.commands.X / ts4k.cli.X
+tests/                  # test_adapter_conformance.py: matrix over the registry
+Dockerfile, docker-compose.yml
 ```
+
+- New provider: adapter + `ProviderSpec` + conformance `Harness`.
+- Upstream JSON goes through `core.safe.conform` before a converter reads it.
 
 ## Deployment Target
 

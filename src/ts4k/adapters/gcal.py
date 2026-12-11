@@ -11,6 +11,8 @@ from typing import Any
 
 from ts4k.adapters.base import BaseAdapter
 from ts4k.core.levels import AccessLevel, check_level, parse_level, scopes_for
+from ts4k.core.normalize import utc_date
+from ts4k.core.safe import conform, require
 from ts4k.core.tz import to_utc_iso
 
 logger = logging.getLogger(__name__)
@@ -48,6 +50,18 @@ def rrule_to_human(rrule: str) -> str:
     elif freq == "YEARLY":
         return "yearly"
     return rrule  # fallback: raw rule
+
+
+# Expected shapes of API payloads (see ``core.safe.conform``).
+_TIME = {"date": str, "dateTime": str, "timeZone": str}
+_EVENT = {
+    "id": str, "summary": str, "location": str, "status": str,
+    "description": str, "recurringEventId": str, "recurrence": [str],
+    "created": utc_date, "updated": utc_date,
+    "start": _TIME, "end": _TIME, "organizer": {"email": str},
+    "attendees": [{"email": str, "displayName": str, "responseStatus": str}],
+    "conferenceData": {"entryPoints": [{"entryPointType": str, "uri": str}]},
+}
 
 
 @dataclass
@@ -180,15 +194,19 @@ class GcalAdapter(BaseAdapter):
                     pageToken=pt,
                 ).execute()
             )
-            raw_events.extend(result.get("items", []))
+            result = require(result, {"nextPageToken": str}, "event list")
+            raw_events.extend(conform(result.get("items"), [_EVENT]) or [])
             page_token = result.get("nextPageToken")
             if not page_token:
                 break
 
-        return [self._normalize_event(e) for e in raw_events]
+        return [self._normalize_event(e) for e in raw_events if e.get("id")]
 
     def _normalize_event(self, event: dict) -> dict:
         """Convert a Google Calendar API event to ts4k normalized dict."""
+        event = require(event, _EVENT, "event")
+        if not event.get("id"):
+            raise ValueError("malformed event response")
         # Determine if all-day
         start_raw = event.get("start", {})
         end_raw = event.get("end", {})
@@ -262,6 +280,7 @@ class GcalAdapter(BaseAdapter):
                 eventId=raw_id,
             ).execute()
         )
+        event = require(event, _EVENT, "event")
         base = self._normalize_event(event)
         # Add full-detail fields
         attendees_full = []
@@ -308,8 +327,9 @@ class GcalAdapter(BaseAdapter):
                     pageToken=pt,
                 ).execute()
             )
-            for cal in result.get("items", []):
-                if cal.get("accessRole") == "freeBusyReader":
+            result = require(result, {"nextPageToken": str}, "calendar list")
+            for cal in conform(result.get("items"), [{"id": str, "summary": str}]) or []:
+                if not cal.get("id") or cal.get("accessRole") == "freeBusyReader":
                     continue
                 calendars.append({
                     "id": cal["id"],

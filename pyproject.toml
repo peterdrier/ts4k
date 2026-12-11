@@ -20,11 +20,10 @@ dependencies = [
     "google-auth-oauthlib>=1.2",
     "html2text>=2024.2",
     "httpx>=0.27",
-    # 1.9.2 is the first release whose streamablehttp_client takes
-    # httpx_client_factory — the hook the WhatsApp HTTP transport hardens the
-    # client through. whatsapp.py imports that module unconditionally, so an
-    # older mcp breaks every command, not just WhatsApp.
-    "mcp>=1.9.2,<2",
+    # Floor 1.22: older releases fail to import against pydantic>=2.12 (which
+    # Python 3.14 requires). The APIs themselves date from 1.10
+    # (TransportSecuritySettings). Ceiling: 2.x blockers are in todos.md.
+    "mcp>=1.22.0,<2",
     "msal>=1.28",
 ]
 

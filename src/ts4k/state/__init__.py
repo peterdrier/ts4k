@@ -76,7 +76,7 @@ PATH_REGISTRY: dict[str, dict[str, str]] = {
     },
     "contacts": {"_CONFIG_DIR": ".", "_CONTACTS_FILE": "contacts.json"},
     "filters": {"_CONFIG_DIR": ".", "_FILTERS_FILE": "filters.json"},
-    "keyed_watermarks": {"_CONFIG_DIR": "."},
+    "keyed_watermarks": {"_CONFIG_DIR": ".", "_SEED_DIR": "."},
     "media": {"_CONFIG_DIR": ".", "_MEDIA_DIR": "media"},
     "meters": {"_CONFIG_DIR": ".", "_METERS_FILE": "meters.json"},
     "settings": {"_CONFIG_DIR": ".", "_SETTINGS_FILE": "settings.json"},

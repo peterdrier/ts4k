@@ -686,35 +686,6 @@ def _resolve_sender(
     return from_field
 
 
-def _filter_by_contact(
-    headers: list[dict], contact: str
-) -> list[dict]:
-    """Expand contact → identifiers, filter headers by from-field match."""
-    idents = contacts.query(contact.lower().strip())
-    if not idents:
-        matches = contacts.find(contact.lower().strip())
-        if matches:
-            idents = next(iter(matches.values()))
-
-    if not idents:
-        # Fallback: substring match on from field
-        term = contact.lower()
-        return [h for h in headers if term in h.get("from", "").lower()]
-
-    # Build a set of raw identifiers (strip source prefix)
-    raw_set: set[str] = set()
-    for ident in idents:
-        raw_set.add(ident.lower())
-        if ":" in ident:
-            raw_set.add(ident.split(":", 1)[1].lower())
-
-    return [
-        h for h in headers
-        if h.get("from", "").lower() in raw_set
-        or any(r in h.get("from", "").lower() for r in raw_set)
-    ]
-
-
 def _live_meters(all_cfg: dict[str, dict[str, Any]]) -> dict[str, list[dict]]:
     """Meter snapshots (#31) for prefixes still configured as HTTP sources.
 
@@ -726,113 +697,6 @@ def _live_meters(all_cfg: dict[str, dict[str, Any]]) -> dict[str, list[dict]]:
     return {
         src: m for src, m in meters.all_meters().items()
         if m and all_cfg.get(src, {}).get("provider", "").lower() == "http"
-    }
-
-
-def _build_top_view(headers: list[dict], top: int) -> dict:
-    """Build the top-level overview: group by source, count senders."""
-    by_source: dict[str, list[dict]] = {}
-    for h in headers:
-        src = h.get("source", "?")
-        by_source.setdefault(src, []).append(h)
-
-    all_cfg = _ensure_sources()
-    sibling_prefixes = _sibling_prefixes(all_cfg)
-    live_meters = _live_meters(all_cfg)
-
-    sources_list = []
-    for src in sorted(by_source.keys()):
-        msgs = by_source[src]
-        dates = [m.get("date", "") for m in msgs if m.get("date")]
-        sender_counts: dict[str, int] = {}
-        for m in msgs:
-            sender = _resolve_sender(m.get("from", ""), m.get("source", ""), sibling_prefixes)
-            sender_counts[sender] = sender_counts.get(sender, 0) + 1
-        top_senders = sorted(sender_counts.items(), key=lambda x: x[1], reverse=True)[:top]
-        entry = {
-            "prefix": src,
-            "label": _SOURCE_LABELS.get(src, src),
-            "count": len(msgs),
-            "date_start": min(dates)[:7] if dates else "",
-            "date_end": max(dates)[:7] if dates else "",
-            "top_senders": [{"name": n, "count": c} for n, c in top_senders[:5]],
-        }
-        # Same staleness filter as the meter-only loop below — a prefix that
-        # once served an HTTP source but now has cached messages under a
-        # different provider must not keep showing the old snapshot.
-        src_meters = live_meters.get(src)
-        if src_meters:
-            entry["meters"] = src_meters
-        sources_list.append(entry)
-
-    # Sources with a live meter snapshot (#31) but no cached messages — HTTP
-    # notification sources poll live and aren't written to the message
-    # cache (like WhatsApp), so they'd otherwise be invisible here.
-    for src, src_meters in sorted(live_meters.items()):
-        if src in by_source:
-            continue
-        sources_list.append({
-            "prefix": src,
-            "label": _SOURCE_LABELS.get(src, src),
-            "count": 0,
-            "date_start": "",
-            "date_end": "",
-            "top_senders": [],
-            "meters": src_meters,
-        })
-
-    return {
-        "level": "top",
-        "total": len(headers),
-        "source_count": len(by_source),
-        "sources": sources_list,
-    }
-
-
-def _build_source_view(
-    headers: list[dict], source: str, top: int
-) -> dict:
-    """Top senders + top threads for a single source."""
-    filtered = [h for h in headers if h.get("source") == source]
-    dates = [m.get("date", "") for m in filtered if m.get("date")]
-
-    sibling_prefixes = _sibling_prefixes(_ensure_sources())
-
-    # Top senders
-    sender_counts: dict[str, int] = {}
-    for m in filtered:
-        sender = _resolve_sender(m.get("from", ""), source, sibling_prefixes)
-        sender_counts[sender] = sender_counts.get(sender, 0) + 1
-    top_senders = sorted(sender_counts.items(), key=lambda x: x[1], reverse=True)[:top]
-
-    # Top threads (only when enough entries have thread_id)
-    thread_counts: dict[str, dict] = {}
-    for m in filtered:
-        tid = m.get("thread_id")
-        if tid:
-            if tid not in thread_counts:
-                thread_counts[tid] = {
-                    "id": tid,
-                    "subject": m.get("subject", ""),
-                    "count": 0,
-                }
-            thread_counts[tid]["count"] += 1
-
-    top_threads = []
-    if len(thread_counts) >= 3:
-        top_threads = sorted(
-            thread_counts.values(), key=lambda x: x["count"], reverse=True
-        )[:top]
-
-    return {
-        "level": "source",
-        "prefix": source,
-        "label": _SOURCE_LABELS.get(source, source),
-        "total": len(filtered),
-        "date_start": min(dates)[:7] if dates else "",
-        "date_end": max(dates)[:7] if dates else "",
-        "top_senders": [{"name": n, "count": c} for n, c in top_senders],
-        "top_threads": top_threads,
     }
 
 
@@ -852,39 +716,6 @@ def _build_period_breakdown(headers: list[dict]) -> list[dict]:
             buckets[key] = buckets.get(key, 0) + 1
 
     return [{"period": k, "count": v} for k, v in sorted(buckets.items())]
-
-
-def _build_contact_view(
-    headers: list[dict], contact: str, top: int
-) -> dict:
-    """By-source + by-period breakdown for a contact."""
-    by_source: dict[str, list[dict]] = {}
-    for h in headers:
-        src = h.get("source", "?")
-        by_source.setdefault(src, []).append(h)
-
-    sources_list = []
-    for src in sorted(by_source.keys()):
-        msgs = by_source[src]
-        dates = [m.get("date", "") for m in msgs if m.get("date")]
-        sources_list.append({
-            "prefix": src,
-            "label": _SOURCE_LABELS.get(src, src),
-            "count": len(msgs),
-            "date_start": min(dates)[:7] if dates else "",
-            "date_end": max(dates)[:7] if dates else "",
-        })
-
-    periods = _build_period_breakdown(headers)
-
-    return {
-        "level": "contact",
-        "contact": contact,
-        "total": len(headers),
-        "source_count": len(by_source),
-        "sources": sources_list,
-        "periods": periods,
-    }
 
 
 def overview(

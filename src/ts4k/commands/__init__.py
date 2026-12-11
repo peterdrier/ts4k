@@ -23,12 +23,8 @@ from ts4k.adapters.o365cal import O365CalAdapter, O365CalAdapterConfig
 from ts4k.adapters.whatsapp import WhatsAppAdapter, WhatsAppAdapterConfig
 from ts4k.commands.admin import (
     _SOURCE_LABELS,
-    _build_contact_view,
     _build_period_breakdown,
-    _build_source_view,
-    _build_top_view,
     _contact_to_query,
-    _filter_by_contact,
     _live_meters,
     _next_month,
     _parse_period,

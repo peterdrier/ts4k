@@ -1105,6 +1105,23 @@ def _normalize_date(date_str: str) -> str:
     return date_str
 
 
+def utc_date(value: object) -> str | None:
+    """Upstream ISO timestamp in UTC; anything already UTC is left alone.
+
+    Naive values are read as UTC and unparseable text passes through.
+    ``None`` for non-strings, so ``core.safe.conform`` drops the field.
+    """
+    if not isinstance(value, str):
+        return None
+    try:
+        dt = datetime.fromisoformat(value)
+        if dt.tzinfo is not None and not dt.utcoffset():
+            return value
+        return _normalize_date(value)
+    except (ValueError, OverflowError):
+        return value
+
+
 def _normalize_address(addr: str) -> str:
     """Normalize email address fields — strip display names, lowercase domain."""
     # Handle "Display Name <email@domain.com>" format.

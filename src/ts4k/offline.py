@@ -92,7 +92,7 @@ def _by_source(rows: list[dict[str, Any]]) -> dict[str, list[dict[str, Any]]]:
 
 
 def _contact_terms(contact: str) -> list[str]:
-    """Sender substrings for a contact — mirrors ``commands._filter_by_contact``."""
+    """Sender substrings for a contact: its identifiers, else its name."""
     key = contact.lower().strip()
     idents = contacts.query(key)
     if not idents:
