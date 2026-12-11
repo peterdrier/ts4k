@@ -54,6 +54,7 @@ import httpx
 
 from ts4k.adapters.base import BaseAdapter
 from ts4k.core.normalize import _normalize_date
+from ts4k.core.safe import conform
 from ts4k.state import meters as meters_state
 
 logger = logging.getLogger(__name__)
@@ -114,6 +115,18 @@ def _synthesize_id(notif: dict) -> str:
         f"{notif.get('subject', '')}|{notif.get('link', '')}"
     )
     return hashlib.sha256(basis.encode("utf-8")).hexdigest()[:12]
+
+
+# Expected shape of one notification (see ``core.safe.conform``).
+_NOTIFICATION = {
+    "id": (str, int), "source": str, "subject": str, "date": str, "link": str,
+}
+
+
+def _notifications(data: dict | None) -> list[dict]:
+    """The usable entries of a poll: those with an id or a subject."""
+    items = conform((data or {}).get("notifications"), [_NOTIFICATION]) or []
+    return [n for n in items if n.get("id") or n.get("subject")]
 
 
 def _notification_to_header(notif: dict, prefix: str) -> dict:
@@ -259,8 +272,7 @@ class HTTPAdapter(BaseAdapter):
         data = await self._poll()
         if not data:
             return []
-        notifications = data.get("notifications", []) or []
-        results = [_notification_to_header(n, self._prefix) for n in notifications]
+        results = [_notification_to_header(n, self._prefix) for n in _notifications(data)]
         if since:
             # Notification dates are normalized to UTC when the header is
             # built, so the watermark has to be too — otherwise this
@@ -279,11 +291,12 @@ class HTTPAdapter(BaseAdapter):
         domain: str | None = None,
     ) -> list[dict]:
         # Single-page endpoint — no server-side query/pagination support.
+        if page_token:
+            raise ValueError(f"HTTP sources don't paginate: {page_token!r}")
         data = await self._poll()
         if not data:
             return []
-        notifications = data.get("notifications", []) or []
-        results = [_notification_to_header(n, self._prefix) for n in notifications]
+        results = [_notification_to_header(n, self._prefix) for n in _notifications(data)]
         if query:
             q = query.lower()
             results = [r for r in results if q in r.get("subject", "").lower()]
@@ -293,8 +306,7 @@ class HTTPAdapter(BaseAdapter):
     async def read_message(self, msg_id: str, prefer_html: bool = False) -> dict:
         raw_id = _strip_prefix(msg_id, self._prefix)
         data = await self._poll()
-        notifications = (data or {}).get("notifications", []) or []
-        for notif in notifications:
+        for notif in _notifications(data):
             candidate = str(notif.get("id") or _synthesize_id(notif))
             if candidate == raw_id:
                 header = _notification_to_header(notif, self._prefix)

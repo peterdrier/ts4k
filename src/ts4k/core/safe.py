@@ -28,6 +28,43 @@ _BAD_FILENAME_CHARS = re.compile(r'[\x00-\x1f<>:"/\\|?*]')
 _CONTROL_CHARS = re.compile(r"[\x00-\x1f\x7f]")
 
 
+def conform(value, shape):
+    """Coerce an untrusted upstream JSON value to *shape*, or return ``None``.
+
+    A shape is a type (or tuple of types) the value must be an instance of,
+    a ``{key: shape}`` dict, a one-element ``[shape]`` list, or a converter
+    function.  Keys and list items that don't fit are dropped, so a
+    converter's ``.get(key, default)`` sees a missing field rather than a
+    ``null`` or a wrong type.  Keys the shape doesn't name pass through.
+    """
+    if isinstance(shape, dict):
+        if not isinstance(value, dict):
+            return None
+        out = {}
+        for key, item in value.items():
+            if key in shape:
+                item = conform(item, shape[key])
+                if item is None:
+                    continue
+            out[key] = item
+        return out
+    if isinstance(shape, list):
+        if not isinstance(value, list):
+            return None
+        return [c for c in (conform(v, shape[0]) for v in value) if c is not None]
+    if isinstance(shape, (type, tuple)):
+        return value if isinstance(value, shape) else None
+    return shape(value)
+
+
+def require(value, shape, what: str):
+    """:func:`conform`, raising ``ValueError`` when the value is the wrong kind."""
+    out = conform(value, shape)
+    if out is None:
+        raise ValueError(f"malformed {what} response")
+    return out
+
+
 def escape_odata_string(value: str) -> str:
     """Escape *value* for use inside a single-quoted OData string literal.
 

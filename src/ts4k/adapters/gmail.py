@@ -27,7 +27,7 @@ from pathlib import Path
 from typing import Any
 
 from ts4k.adapters.base import BaseAdapter
-from ts4k.core.safe import odata_datetime, search_term
+from ts4k.core.safe import conform, odata_datetime, require, search_term
 
 logger = logging.getLogger(__name__)
 
@@ -54,6 +54,19 @@ class GmailAdapterConfig:
 # ---------------------------------------------------------------------------
 # Response converters — pure functions, easy to test
 # ---------------------------------------------------------------------------
+
+# Expected shapes of API payloads (see ``core.safe.conform``).
+_PART: dict = {
+    "mimeType": str,
+    "filename": str,
+    "headers": [{"name": str, "value": str}],
+    "body": {"data": str, "attachmentId": str, "size": int},
+}
+_PART["parts"] = [_PART]
+_MESSAGE = {
+    "id": str, "threadId": str, "snippet": str, "labelIds": [str],
+    "internalDate": (str, int), "sizeEstimate": int, "payload": _PART,
+}
 
 
 def _get_header(headers: list[dict], name: str) -> str:
@@ -194,7 +207,7 @@ def _internal_date_to_iso(internal_date: str | int | None) -> str:
         epoch_ms = int(internal_date)
         dt = datetime.fromtimestamp(epoch_ms / 1000, tz=timezone.utc)
         return dt.strftime("%Y-%m-%dT%H:%M:%SZ")
-    except (ValueError, TypeError, OSError):
+    except (ValueError, TypeError, OSError, OverflowError):
         return ""
 
 
@@ -203,6 +216,7 @@ def _msg_to_headers(msg: dict, prefix: str) -> dict:
 
     Returns dict with: id, thread_id, from, subject, date, snippet, source.
     """
+    msg = require(msg, _MESSAGE, "message")
     headers = msg.get("payload", {}).get("headers", [])
     msg_id = msg.get("id", "")
     thread_id = msg.get("threadId", "")
@@ -233,6 +247,7 @@ def _msg_to_full(msg: dict, prefix: str, prefer_html: bool = False) -> dict:
     Returns dict with: id, from, subject, date, body, and optional
     to, cc, message_id, attachments.
     """
+    msg = require(msg, _MESSAGE, "message")
     payload = msg.get("payload", {})
     headers = payload.get("headers", [])
     msg_id = msg.get("id", "")
@@ -272,12 +287,13 @@ def _thread_to_dict(thread: dict, prefix: str) -> dict:
 
     Returns dict with: thread_id, subject, message_count, messages.
     """
+    thread = require(thread, {"id": str, "messages": [_MESSAGE]}, "thread")
     thread_id = thread.get("id", "")
     messages_raw = thread.get("messages", [])
 
     messages = []
     subject = ""
-    for i, msg in enumerate(messages_raw):
+    for i, msg in enumerate(m for m in messages_raw if m.get("id")):
         full = _msg_to_full(msg, prefix)
         full["index"] = i + 1
         if i == 0 and full.get("subject"):
@@ -453,7 +469,11 @@ class GmailAdapter(BaseAdapter):
             lambda: service.users().messages().list(**list_args).execute()
         )
 
-        message_ids = [m["id"] for m in list_result.get("messages", [])]
+        list_result = require(
+            list_result, {"messages": [{"id": str}], "nextPageToken": str},
+            "message list",
+        )
+        message_ids = [m["id"] for m in list_result.get("messages", []) if m.get("id")]
         if not message_ids:
             return []
 
@@ -571,7 +591,10 @@ class GmailAdapter(BaseAdapter):
             )
         await asyncio.to_thread(batch.execute)
 
-        header_dicts = [_msg_to_headers(msg, self._prefix) for msg in results]
+        header_dicts = [
+            _msg_to_headers(msg, self._prefix)
+            for msg in conform(results, [_MESSAGE]) if msg.get("id")
+        ]
         return header_dicts, failed_ids
 
     async def read_message(self, msg_id: str, prefer_html: bool = False) -> dict:
@@ -586,6 +609,9 @@ class GmailAdapter(BaseAdapter):
                 format="full",
             ).execute()
         )
+        msg = require(msg, _MESSAGE, "message")
+        if not msg.get("id"):
+            raise ValueError("malformed message response")
         full = _msg_to_full(msg, self._prefix, prefer_html=prefer_html)
 
         # Resolve an externalized preferred body part. The preferred part's

@@ -179,6 +179,10 @@ class BaseAdapter(ABC):
         """Move a message to trash (recoverable)."""
         raise NotImplementedError(f"{type(self).__name__} does not support trash")
 
+    async def move_to_folder(self, msg_id: str, folder_name: str) -> dict:
+        """Move a message to a named folder."""
+        raise NotImplementedError(f"{type(self).__name__} does not support move")
+
     async def modify_thread(
         self, thread_id: str, action: str, label: str | None = None
     ) -> dict:
