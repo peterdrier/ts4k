@@ -16,6 +16,7 @@ from ts4k.commands.registry import (
     _make_adapter,
     _prefix_from_id,
     _resolve_prefixes,
+    get_spec,
 )
 from ts4k.core.filter import apply_filters
 from ts4k.core.format import (
@@ -190,6 +191,14 @@ def _resolve_ref(id_or_ref: str, ref_table: RefTable | None) -> str:
         if resolved is not None:
             return resolved
     return id_or_ref
+
+
+def _no_messages_error(prefix: str, cfg: dict[str, Any]) -> str | None:
+    """Refusal text for a calendar or contacts source asked for a message."""
+    spec = get_spec(cfg.get("provider", ""))
+    if spec is None or spec.messaging:
+        return None
+    return f"Source {prefix!r} ({spec.label}) has no messages."
 
 
 # ---------------------------------------------------------------------------
@@ -573,6 +582,8 @@ async def get_message(
 
     if not cfg:
         return CommandResult(error=f"No source configured for prefix {prefix!r}.")
+    if error := _no_messages_error(prefix, cfg):
+        return CommandResult(error=error)
 
     # Read-through: check cache first. The cache stores the compact-mode
     # body, so only serve it when compact mode is requested — and only when
@@ -666,6 +677,8 @@ async def get_thread(
 
     if not cfg:
         return CommandResult(error=f"No source configured for prefix {prefix!r}.")
+    if error := _no_messages_error(prefix, cfg):
+        return CommandResult(error=error)
 
     adapter = _make_adapter(prefix, cfg)
     if adapter is None:
@@ -760,7 +773,10 @@ async def list_messages(
                         msg.get("id", ""), msg, provider=provider,
                         mailbox=_mailbox_identity(cfg),
                     )
-                    all_messages.append(msg)
+                    # Backstop: not every adapter applies sender/domain
+                    # (query keeps the adapter's own semantics).
+                    if _matches_post_filters(msg, sender=sender, domain=domain):
+                        all_messages.append(msg)
         except Exception as exc:
             logger.warning("[%s] adapter failed: %s", prefix, exc)
 

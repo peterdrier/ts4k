@@ -416,7 +416,12 @@ def _make_adapter(
         # Contacts are not messages: CardDAV sources are reached only by
         # `ts4k contacts sync`, never by the message fan-out.
         return None
-    return spec.factory(prefix, cfg)
+    try:
+        return spec.factory(prefix, cfg)
+    except Exception as exc:
+        # One mistyped source (level=reed) must not take down the others.
+        logger.warning("[%s] bad source config: %r", prefix, exc)
+        return None
 
 
 def _resolve_prefixes(source: str | None) -> list[str]:
