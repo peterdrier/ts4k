@@ -69,7 +69,7 @@ _LIST_SELECT = (
 )
 _READ_SELECT = (
     "id,subject,from,receivedDateTime,body,toRecipients,"
-    "ccRecipients,conversationId,hasAttachments,internetMessageId"
+    "ccRecipients,conversationId,hasAttachments,internetMessageId,isRead"
 )
 
 
@@ -236,6 +236,7 @@ def _message_to_dict(data: dict, prefix: str) -> dict:
         "date": data.get("receivedDateTime", ""),
         "body": body,
         "has_attachments": data.get("hasAttachments", False),
+        "unread": not data.get("isRead", True),
     }
 
     to_recip = data.get("toRecipients")

@@ -865,3 +865,11 @@ class TestStripPrefix:
 
     def test_leaves_other_prefix(self):
         assert _strip_prefix("ob:AAMkAbc123", "oa") == "ob:AAMkAbc123"
+
+
+def test_full_message_carries_unread_state():
+    from ts4k.adapters.o365 import _READ_SELECT, _message_to_dict
+
+    assert _message_to_dict({"id": "1", "isRead": False}, "o")["unread"] is True
+    assert _message_to_dict({"id": "1", "isRead": True}, "o")["unread"] is False
+    assert "isRead" in _READ_SELECT.split(",")

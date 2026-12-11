@@ -74,3 +74,18 @@ class TestSaveMedia:
 
         assert dest.is_relative_to(tmp_media_dir.resolve())
         assert dest.parent == tmp_media_dir.resolve()
+
+
+class TestMediaWriter:
+    def test_concurrent_writers_do_not_share_a_temp_file(self, tmp_media_dir):
+        first = media.MediaWriter("g:1", "report.bin")
+        second = media.MediaWriter("g:1", "report.bin")
+
+        with first:
+            first.write(b"aaaa")
+            with second:
+                second.write(b"bb")
+
+        assert first.path == second.path
+        assert first.path.read_bytes() == b"aaaa"  # last to finish, intact
+        assert [p.name for p in tmp_media_dir.iterdir()] == [first.path.name]

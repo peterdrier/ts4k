@@ -222,6 +222,25 @@ def _pylower(value: Any) -> str:
     return str(value).lower() if value is not None else ""
 
 
+def _restrict(path: Path) -> None:
+    """Make the cache directory and DB owner-only (POSIX).
+
+    The DB is created 0600 before SQLite opens it; SQLite gives the
+    ``-wal``/``-shm`` sidecars the main file's mode.  Existing files are
+    tightened too.
+    """
+    if os.name == "nt":
+        return
+    try:
+        os.chmod(path.parent, 0o700)
+    except PermissionError:  # a mounted directory we can write but don't own
+        pass
+    os.close(os.open(path, os.O_RDWR | os.O_CREAT, 0o600))
+    for name in (path, f"{path}-wal", f"{path}-shm"):
+        if os.path.exists(name):
+            os.chmod(name, 0o600)
+
+
 def _open(path: Path) -> sqlite3.Connection:
     conn = sqlite3.connect(path, timeout=_BUSY_TIMEOUT_S, isolation_level=None)
     conn.execute(f"PRAGMA busy_timeout = {int(_BUSY_TIMEOUT_S * 1000)}")
@@ -271,6 +290,7 @@ def _connect() -> Iterator[sqlite3.Connection]:
             pool[key] = stale
         path.parent.mkdir(parents=True, exist_ok=True)
         with _init_guard, file_lock(path):
+            _restrict(path)
             conn = _open(path)
             try:
                 _init_schema(conn)

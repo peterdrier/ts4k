@@ -263,6 +263,7 @@ def _msg_to_full(msg: dict, prefix: str, prefer_html: bool = False) -> dict:
         "date": _internal_date_to_iso(msg.get("internalDate")),
         "body": _decode_body(payload, prefer_html=prefer_html),
         "source": prefix,
+        "unread": "UNREAD" in msg.get("labelIds", []),
     }
 
     to = _get_header(headers, "To")

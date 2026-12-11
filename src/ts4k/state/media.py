@@ -90,7 +90,7 @@ class AttachmentTooLarge(ValueError):
 class MediaWriter:
     """Stream an untrusted download into the media store, size-capped.
 
-    Bytes go to a ``.part`` sibling that is renamed into place only once
+    Bytes go to a unique ``.part`` sibling that is renamed into place only once
     the whole file arrived within *max_bytes*; an oversize or failed
     download leaves nothing behind.  ``path`` is the final destination.
     """
@@ -99,13 +99,17 @@ class MediaWriter:
         self, msg_id: str, filename: str, max_bytes: int = MAX_ATTACHMENT_BYTES
     ) -> None:
         self.path = _dest_path(msg_id, filename)
-        self._part = safe_child_path(self.path.parent, self.path.name + ".part")
+        # Unique per writer: concurrent downloads of one attachment must not
+        # share a temp file.
+        self._part = safe_child_path(
+            self.path.parent, f"{self.path.name}.{os.urandom(6).hex()}.part"
+        )
         self._max = max_bytes
         self.size = 0
         self._fh: BinaryIO | None = None
 
     def __enter__(self) -> MediaWriter:
-        flags = os.O_WRONLY | os.O_CREAT | os.O_TRUNC | getattr(os, "O_BINARY", 0)
+        flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_BINARY", 0)
         self._fh = os.fdopen(os.open(self._part, flags, 0o600), "wb")
         return self
 

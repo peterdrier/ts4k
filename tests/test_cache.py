@@ -1,5 +1,7 @@
 """Tests for ts4k.state.cache."""
 
+import sys
+
 import pytest
 
 # Point cache at a temp directory before importing the module.
@@ -419,3 +421,23 @@ class TestCacheBatch:
             pass
 
         assert call_count == 0
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="POSIX permission bits")
+def test_cache_db_is_owner_only(tmp_path):
+    import ts4k.state.cache as mod
+
+    header = {"from": "a@x", "subject": "s", "date": "2026-01-01T00:00:00Z", "source": "g"}
+    store_header("g:1", header, provider="gmail")
+    db = tmp_path / "cache" / "cache.db"
+    files = [p for p in (tmp_path / "cache").iterdir() if p.name.startswith("cache.db")]
+    assert db in files
+    assert {p.stat().st_mode & 0o777 for p in files} == {0o600}
+    assert (tmp_path / "cache").stat().st_mode & 0o777 == 0o700
+
+    # A DB created before this fix is tightened on the next start.
+    mod.close()
+    db.chmod(0o644)
+    mod._initialized.clear()
+    store_header("g:2", header, provider="gmail")
+    assert db.stat().st_mode & 0o777 == 0o600
