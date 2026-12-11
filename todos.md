@@ -1,5 +1,5 @@
 # ts4k — Open Work
-Last synced: 2026-07-31 (v0.2.1)
+Last synced: 2026-12-11 (v0.2.2)
 
 ## P1 — Bugs / Reliability
 
@@ -12,7 +12,7 @@ Last synced: 2026-07-31 (v0.2.1)
 - [x] ~~**Jules/Bolt PR backlog**~~ — 16 duplicate daily perf PRs triaged: #45 merged (regex pre-compilation in normalize.py), rest closed. Bolt's daily task on jules.google.com may need retargeting/disabling.
 - [x] ~~**`status` reports false [ok] for expired tokens**~~ [#21](https://github.com/peterdrier/ts4k/issues/21) — Fixed: unified `ts4k auth [target]` command, token health validation with scope checking, `[ok]`/`[auth]`/`[error]`/`[na]` tags in status output. (v0.1.18)
 - [x] ~~**Deploy plan drift**~~ — deploy-plan.md updated: connector table reflects direct APIs for Gmail/O365, submodule scope reduced, s6 justification revised. Intentions doc created at `docs/intentions.md`. (codex-issues #3)
-- [ ] **Secrets handling unresolved** — .env/mounted secrets/wizard undecided while connector creds are central. Security gap in deployment path. (codex-issues #4)
+- [x] ~~**Secrets handling unresolved**~~ — mounted secret files (`*_FILE`), token files written 0600 atomically. (codex-issues #4)
 - [x] ~~**CLI help cleanup**~~ [#4](https://github.com/peterdrier/ts4k/issues/4) — `-h` deduplicated with `aliases=`; cross-references `help`; auth errors link to setup docs; first-run `help` shows quick setup guide.
 - [x] ~~**src add breaks WhatsApp**~~ [#6](https://github.com/peterdrier/ts4k/issues/6) — `server_command` auto-split on spaces in CLI; coerced from string in adapter; help updated with examples and o365 keys.
 - [x] ~~**Usage log improvements**~~ [#10](https://github.com/peterdrier/ts4k/issues/10) — All 10 items addressed: relative `--since`, empty results, `0b` size, non-interactive auth, wrong syntax errors, WhatsApp JID→name fallback, stderr→stdout for command results, thread from message ID via cache, common mistakes in help, filter discoverability via skill/llm-help.
@@ -40,20 +40,20 @@ Last synced: 2026-07-31 (v0.2.1)
 - [ ] **MCP lifecycle ownership** — Unclear who owns restart/failure semantics. Resolve before production. (codex-issues #6)
 - [ ] **Observability plan** — No concrete logging/metrics/alerting/tracing plan beyond status output. (codex-issues #7)
 - [ ] **Bundle whatsapp-mcp-server** [#7](https://github.com/peterdrier/ts4k/issues/7) — Single-command WhatsApp setup: clone, install deps, generate config, register source, guide auth. Managed service directory at `~/.config/ts4k/services/`. Phase 2+ work.
-- [ ] [MEDIUM/Security] **OAuth token files lack restrictive permissions** — Token files written without `0o600`; readable by other users on shared systems. `auth/google.py:90,138`, `auth/microsoft.py:137`. (found by: security audit, 2026-03-08)
-- [ ] [MEDIUM/Security] **O365 input validation** — Message IDs and mailbox not validated before URL interpolation; path traversal and OData injection possible. `adapters/o365.py:205,305,319`. (found by: security audit, 2026-03-08)
-- [ ] [MEDIUM/Security] **MCP HTTP transport has no auth** — Anyone who can reach the port gets full tool access. `server.py:333-336`. (found by: security audit, 2026-03-08)
-- [ ] [MEDIUM/Quality] **`commands.py` decomposition** — 1578 lines; Gemini identified 7 extractable module groups + 2 consolidation patterns. (found by: complexity scan, 2026-03-08)
-- [ ] [LOW/Security] Cache body filename sanitization only replaces `:` → `_`; crafted IDs could write outside cache dir. `state/cache.py:69`. (found by: security audit, 2026-03-08)
+- [x] [MEDIUM/Security] ~~**OAuth token files lack restrictive permissions**~~ — Fixed: written atomically, 0600 on POSIX.
+- [x] [MEDIUM/Security] ~~**O365 input validation**~~ — Fixed: IDs, mailbox, search terms and nextLinks escaped/validated (`core/safe.py`).
+- [x] [MEDIUM/Security] ~~**MCP HTTP transport has no auth**~~ — Fixed: loopback default, Bearer auth, fails closed off-loopback.
+- [x] [MEDIUM/Quality] ~~**`commands.py` decomposition**~~ — Fixed: `commands/` and `cli/` are packages with a provider registry.
+- [x] [LOW/Security] ~~Cache body filename sanitization~~ — Fixed: bodies live in SQLite.
 - [ ] [LOW/Infra] `.pytest_tmp` with broken NTFS permissions — blocks Gemini CLI folder scanning. Remove via `cmd /c rmdir .pytest_tmp`. (found by: maintenance scan, 2026-03-08)
 
 ## Phase 5 — Send + Docker + Release (incomplete)
 
 - [x] ~~**Draft message creation**~~ [#18](https://github.com/peterdrier/ts4k/issues/18) — Gmail and O365 draft creation with reply threading, blockquoting, and proper headers. CLI `draft create`, MCP `draft` tool. Requires source level >= draft.
 - [x] ~~**Non-destructive mailbox management**~~ [#19](https://github.com/peterdrier/ts4k/issues/19) — Archive, label, mark read/unread, trash for Gmail and O365. Batch support, dry-run mode, ref resolution. CLI `manage`/`m`, MCP `manage` tool. Requires source level >= modify. Per-source permission levels (readonly/modify/draft/send) with scope-aware OAuth re-auth.
-- [ ] **Docker template** — Dockerfile + docker-compose for ts4k + connectors. deploy-plan.md has full design; no implementation yet. *Soft-blocked by secrets handling decision (P1).*
+- [x] ~~**Docker template**~~ — `Dockerfile` + `docker-compose.yml`, ts4k only; bundled connectors still planned (deploy-plan.md).
 - [x] ~~PyPI packaging~~ — `pyproject.toml` with entry points, installable via `pip install -e .`. Minor metadata polish remaining.
-- [x] ~~Public release docs~~ — README, setup guides, usage docs (73543c3). Docker/contributing docs pending. *(Setup doc improvements tracked in [#5](https://github.com/peterdrier/ts4k/issues/5))*
+- [x] ~~Public release docs~~ — README, setup guides, usage docs (73543c3). Contributing docs pending. *(Setup doc improvements tracked in [#5](https://github.com/peterdrier/ts4k/issues/5))*
 - [x] ~~Help system~~ — Human-readable `help` + LLM-optimized `skill` reference, both working. *(Improvements tracked in [#4](https://github.com/peterdrier/ts4k/issues/4))*
 
 ## Phase 6 — Calendar
@@ -66,6 +66,28 @@ Last synced: 2026-07-31 (v0.2.1)
 - [x] ~~**`ts4k cal` command**~~ — `today`, `week`, `next`, `range`, `event`, `create`, `update`, `rsvp` subcommands with setup wizard. MCP tools: `cal`, `cal_create`, `cal_manage`. (Phase 6a, v0.1.17)
 - [x] ~~**O365 Calendar extension**~~ — O365CalAdapter with list/create/update events, setup wizard, `list_o365_calendars`. (Phase 6b, 873f527)
 - [ ] **Attendee context enrichment** — Cross-reference calendar attendees with contacts map + message cache. The headline feature: "You have 3 unread from Sarah, last thread: Q1 budget review." (Phase 6c) *Depends on at least one calendar adapter (6a or 6b).*
+
+## Sprint follow-ups (2026-12)
+
+- [ ] **Provider checks still outside the registry** — `src add`, `_auth_interactive`, `_mailbox_identity`, the gmail/o365 filter in `get_mailbox_stats`, the WhatsApp check in `send_message`, `_suggest_cal_prefix`.
+- [ ] **`list --offline` is CLI-only** — no MCP parameter.
+- [ ] **`cache prune --max-bytes` counts stored text**, not disk size.
+- [ ] **POSIX 0600 and symlink security tests** need a Linux run.
+- [ ] **Shared-mailbox `page_token` allow-list** assumes Graph nextLinks repeat `/users/<mailbox>/messages`; unverified against live Graph.
+- [ ] **`save_media` trusts the local path** the WhatsApp bridge reports.
+
+### mcp 2.x upgrade — blocked (tried 2.3.0)
+
+Suite stops at collection with 28 errors. Pin stays `>=1.22.0,<2`.
+
+| Blocker | Where | Error / change |
+|---------|-------|----------------|
+| `mcp.server.fastmcp` removed | `server.py:35` | `ModuleNotFoundError`; now `mcp.server.mcpserver.MCPServer` |
+| `streamablehttp_client` removed | `adapters/whatsapp.py:39` | `ImportError`; now `streamable_http_client(url, http_client=httpx2.AsyncClient)` |
+| No `httpx_client_factory`; client is `httpx2` | `adapters/wa_bridge_auth.py:153,224` | `BridgeHmacTransport` (the bridge auth) must be ported and re-reviewed |
+| `settings.host`, `settings.transport_security`, `_session_manager` gone | `server.py:653-671` | Pass `transport_security=` / `host=` to `streamable_http_app()` |
+| `CallToolResult.isError` renamed | `adapters/whatsapp.py` `_call_tool` | `is_error` |
+| `create_connected_server_and_client_session` removed | `tests/test_security.py:877,1416,1439` | Session-isolation tests need a new harness |
 
 ## P4 — Future Adapters
 
