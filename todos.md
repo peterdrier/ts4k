@@ -19,8 +19,8 @@ Last synced: 2026-12-11 (v0.2.2)
 
 ## P1.5 — Bugs / Normalization
 
-- [ ] **WhatsApp 1-on-1 chat: wrong `from` field** — Private chats show an unrelated label (e.g. "Anker technology") in `from` instead of the contact name. Sender ends up in `subject`. Likely a WhatsApp adapter normalization bug — group vs 1-on-1 detection issue.
-- [ ] **WhatsApp group system notifications swap sender/chat** [#11](https://github.com/peterdrier/ts4k/issues/11) — "Group members have changed" notifications show group name in FROM and member in SUBJECT (reversed). Either filter out membership-change notifications or fix the mapping.
+- [x] **WhatsApp 1-on-1 chat: wrong `from` field** (fixed 2026-12 sprint from bridge source; not live-verified) — Private chats show an unrelated label (e.g. "Anker technology") in `from` instead of the contact name. Sender ends up in `subject`. Likely a WhatsApp adapter normalization bug — group vs 1-on-1 detection issue.
+- [x] **WhatsApp group system notifications swap sender/chat** (adapter mapping hardened 2026-12 sprint; not live-verified) [#11](https://github.com/peterdrier/ts4k/issues/11) — "Group members have changed" notifications show group name in FROM and member in SUBJECT (reversed). Either filter out membership-change notifications or fix the mapping.
 - [x] ~~**Gmail 429 on listings**~~ [#12](https://github.com/peterdrier/ts4k/issues/12) — Fixed: chunked batch fetch (groups of 25), cache check before API calls, 429 retry.
 - [x] ~~**O365 search returns 400 + no sender filtering**~~ [#15](https://github.com/peterdrier/ts4k/issues/15) — Search/flags had landed in v0.1.16–0.1.19; PR #50 fixed the live-verified gaps: sender-filter oldest-first ordering, query+sender 400 (KQL fold), whatsnew nextLink pagination past 200, single-source watermark-skip hole from #23, cal-adapter count TypeError. Overview drill-down superseded by `list --from/--domain`.
 
@@ -28,7 +28,7 @@ Last synced: 2026-12-11 (v0.2.2)
 
 - [x] ~~**Skill text: unified whatsnew guidance**~~ [#14](https://github.com/peterdrier/ts4k/issues/14) — Fixed: whatsnew shows all-sources-by-default, `--source` as optional filter.
 - [x] ~~**Skill text: prevent piped workarounds**~~ [#13](https://github.com/peterdrier/ts4k/issues/13) — Fixed: anti-piping guidance with correct alternatives.
-- [ ] **Thread-level operations mode** [#20](https://github.com/peterdrier/ts4k/issues/20) — Gmail thread-based manage+listings. `manage archive <ref> --thread` archives entire thread. Thread-collapsed listings (one row per thread with participants, count, date range). Major token savings for multi-message threads. O365 equivalent TBD.
+- [ ] **Thread-level operations mode** [#20](https://github.com/peterdrier/ts4k/issues/20) — Gmail thread-based manage+listings. `manage archive <ref> --thread` archives entire thread. Thread-collapsed listings (one row per thread with participants, count, date range). Major token savings for multi-message threads. O365 `manage --thread` done via Graph `$batch` (2026-12 sprint, mock-tested only).
 - [ ] **Skill output: agents check --help too often** [#16](https://github.com/peterdrier/ts4k/issues/16) — Agents call `--help` 4x/session. Skill output needs compact cheat sheet with `get` syntax examples. Clarify argument order.
 - [ ] **Document known-empty/noisy inboxes** [#17](https://github.com/peterdrier/ts4k/issues/17) — Agents waste calls widening date ranges on empty/low-traffic inboxes. Add inbox metadata to `skill` output or `ts4k sources` command showing activity level, noise patterns, recommended date ranges.
 - [ ] **Setup doc deep links** [#5](https://github.com/peterdrier/ts4k/issues/5) — Add direct console/portal URLs to Gmail/O365 setup docs so users don't have to navigate by menu path. Gmail needs 4 deep links; O365 sidebar hints. Partially addressed by O365 doc improvements (c948c36, ea07f3d).
@@ -65,7 +65,7 @@ Last synced: 2026-12-11 (v0.2.2)
 - [x] ~~**Google Calendar adapter**~~ — Direct Google Calendar API via `src/ts4k/adapters/gcal.py`. List/create/update events, RSVP, recurring event support, adaptive time formatting. (Phase 6a, v0.1.17)
 - [x] ~~**`ts4k cal` command**~~ — `today`, `week`, `next`, `range`, `event`, `create`, `update`, `rsvp` subcommands with setup wizard. MCP tools: `cal`, `cal_create`, `cal_manage`. (Phase 6a, v0.1.17)
 - [x] ~~**O365 Calendar extension**~~ — O365CalAdapter with list/create/update events, setup wizard, `list_o365_calendars`. (Phase 6b, 873f527)
-- [ ] **Attendee context enrichment** — Cross-reference calendar attendees with contacts map + message cache. The headline feature: "You have 3 unread from Sarah, last thread: Q1 budget review." (Phase 6c) *Depends on at least one calendar adapter (6a or 6b).*
+- [x] **Attendee context enrichment** (done 2026-12 sprint: `cal event`, `cal ... --context`, `contacts context`; counts cover cached Gmail/O365 only) — Cross-reference calendar attendees with contacts map + message cache. The headline feature: "You have 3 unread from Sarah, last thread: Q1 budget review." (Phase 6c) *Depends on at least one calendar adapter (6a or 6b).*
 
 ## Sprint follow-ups (2026-12)
 
@@ -75,6 +75,10 @@ Last synced: 2026-12-11 (v0.2.2)
 - [ ] **POSIX 0600 and symlink security tests** need a Linux run.
 - [ ] **Shared-mailbox `page_token` allow-list** assumes Graph nextLinks repeat `/users/<mailbox>/messages`; unverified against live Graph.
 - [ ] **`save_media` trusts the local path** the WhatsApp bridge reports.
+- [ ] **Forward under a short note is stripped** — agent sees only the note. Pinned by an existing test; xfail in the normalization corpus. Decide: keep the forwarded block?
+- [ ] **`get --extract` text skips signature/reply/unsubscribe stripping** (would delete document content, e.g. a markdown `---`). `--extract -f json` prints the file path first, so output isn't pure JSON.
+- [ ] **Attendee context counts** cover cached Gmail/O365 mail *from* a person only; WhatsApp is never cached; `unread` is as of caching time.
+- [ ] **Live verification pending**: O365 `manage --thread` (`$batch`) and the WhatsApp 1-on-1 / group-notice mapping are mock-tested only.
 
 ### mcp 2.x upgrade — blocked (tried 2.3.0)
 

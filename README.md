@@ -72,6 +72,7 @@ ts4k list --since 2d             # Messages from last 2 days (stateless)
 ts4k list --source g             # Only this source (e.g. your Gmail account "g")
 ts4k get g:19abc123              # Read message by native ID
 ts4k list -q "budget" -n 10     # Search messages
+ts4k get 3 --media 0 --extract   # Save attachment 0, print its path and text (local; .pdf needs pypdf)
 ts4k overview                    # Hierarchical cache summary
 ```
 
@@ -99,7 +100,9 @@ ts4k cal tomorrow                # Tomorrow's events
 ts4k cal week                    # This week (Mon-Sun)
 ts4k cal next 5                  # Next 5 events
 ts4k cal range --from 2026-04-01 --to 2026-04-07
-ts4k cal event 3                 # Full detail for ref #3
+ts4k cal event 3                 # Full detail + per-attendee context (--no-context to skip)
+ts4k cal week --context          # Add one line per attendee: unread, last thread
+ts4k contacts context alice      # Cross-platform dossier for one person
 ```
 
 ### Apple / iCloud Calendar (CalDAV)
@@ -168,6 +171,7 @@ ts4k manage read g:abc,g:def             # Mark as read
 ts4k manage trash g:abc                   # Move to trash (recoverable)
 ts4k manage list-labels g:any             # List available labels
 ts4k manage archive g:abc --dry-run       # Preview without acting
+ts4k manage archive 3 --thread            # Whole thread (Gmail and O365)
 ```
 
 ### Creating drafts
