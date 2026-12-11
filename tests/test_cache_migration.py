@@ -166,3 +166,23 @@ def test_stale_schema_entries_stay_stale(tmp_path):
     assert cache.get_header("g:old") is None
     assert cache.stats()["stale"] == 1
     assert cache.clear(stale_only=True) == 1
+
+
+def test_unretirable_legacy_is_not_reimported_every_call(tmp_path, monkeypatch):
+    _write_legacy(tmp_path, {"g:1": _entry()}, {"g:1": "b"})
+
+    def stuck(path):
+        raise OSError("locked by another program")
+
+    calls = {"n": 0}
+    real = cache._migrate_legacy
+
+    def counting(conn):
+        calls["n"] += 1
+        real(conn)
+
+    monkeypatch.setattr(cache, "_retire", stuck)
+    monkeypatch.setattr(cache, "_migrate_legacy", counting)
+    for _ in range(5):
+        assert cache.count() == 1
+    assert calls["n"] == 1

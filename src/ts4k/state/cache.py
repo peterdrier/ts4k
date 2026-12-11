@@ -190,6 +190,9 @@ DELETE FROM bodies WHERE msg_id = ? AND EXISTS (
 _fts5: bool | None = None
 _init_guard = threading.Lock()
 _initialized: set[str] = set()
+# Legacy files already handled this process; an import whose files can't be
+# retired is retried only when they change, not on every connection.
+_legacy_seen: set[tuple] = set()
 
 
 def fts5_available() -> bool:
@@ -251,7 +254,12 @@ def _connect() -> Iterator[sqlite3.Connection]:
     path = _db_path()
     key = str(path)
     pool = _pool()
-    if key not in _initialized or not path.exists() or _legacy_present():
+    legacy = _legacy_signature()
+    if (
+        key not in _initialized
+        or not path.exists()
+        or (legacy is not None and legacy not in _legacy_seen)
+    ):
         stale = pool.pop(key, None)
         if stale is not None and not path.exists():
             stale.close()  # DB file was removed underneath us
@@ -266,6 +274,8 @@ def _connect() -> Iterator[sqlite3.Connection]:
             finally:
                 conn.close()
             _initialized.add(key)
+            if legacy is not None:
+                _legacy_seen.add(legacy)
     conn = pool.get(key)
     if conn is None:
         conn = pool[key] = _open(path)
@@ -412,6 +422,18 @@ def _mailbox_clause(mailboxes: dict[str, str] | None) -> tuple[str, list[Any]]:
 
 def _legacy_present() -> bool:
     return _INDEX_FILE.is_file() or _BODIES_DIR.is_dir()
+
+
+def _legacy_signature() -> tuple | None:
+    """Identity of the legacy files on disk (``None`` when there are none)."""
+    sig = []
+    for p in (_INDEX_FILE, _BODIES_DIR):
+        try:
+            st = p.stat()
+            sig.append((str(p), st.st_mtime_ns, st.st_size))
+        except OSError:
+            sig.append(None)
+    return tuple(sig) if any(sig) else None
 
 
 def _retire(path: Path) -> None:
