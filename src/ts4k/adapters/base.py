@@ -185,8 +185,8 @@ class BaseAdapter(ABC):
         """Apply a management *action* to every message in a thread.
 
         *action* is one of the manage actions: archive, unarchive, label,
-        unlabel, read, unread, trash.  Implementations must do this in a
-        single platform call, not a per-message loop.
+        unlabel, read, unread, trash.  Implementations must not issue one
+        request per message: use a thread-level call or request batching.
         """
         raise NotImplementedError(
             f"{type(self).__name__} does not support thread operations"

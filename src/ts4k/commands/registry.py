@@ -349,7 +349,7 @@ _SPECS: tuple[ProviderSpec, ...] = (
     ProviderSpec(
         "o365", "O365", O365Adapter, _make_o365, _health_microsoft,
         aliases=("outlook", "office", "365"),
-        messaging=True, cacheable=True, manage=True, draft=True,
+        messaging=True, cacheable=True, manage=True, draft=True, thread_ops=True,
     ),
     ProviderSpec(
         "github", "GitHub", GitHubAdapter, _make_github, _health_github,

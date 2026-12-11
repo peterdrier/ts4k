@@ -358,7 +358,7 @@ async def manage_message(
     Actions: archive, unarchive, label, unlabel, read, unread, trash, list-labels.
 
     When *thread* is set the action covers every message in each thread
-    (Gmail only) — one API call per thread.
+    (Gmail: one API call per thread; O365: $batch).
     """
     # Resolve refs to full IDs
     ids = [_resolve_ref(mid.strip(), ref_table) for mid in msg_id.split(",")]
@@ -435,7 +435,7 @@ async def manage_message(
         if isinstance(e, NotImplementedError) and thread:
             return (
                 f"{mid}: error — thread operations not supported for "
-                f"source {prefix!r} (Gmail only)"
+                f"source {prefix!r} (Gmail and O365 only)"
             )
         return f"{mid}: error — {e}"
 

@@ -50,7 +50,7 @@ def _cmd_help(args: argparse.Namespace) -> None:
     print("       ts4k sources  shows configured source prefixes")
     print()
     print("Threads: list/whatsnew --threads  one row per thread; refs resolve to threads")
-    print("         manage ACTION REF --thread  act on every message in the thread (Gmail)")
+    print("         manage ACTION REF --thread  act on every message in the thread (Gmail, O365)")
 
     if not all_cfg:
         print()

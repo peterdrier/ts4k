@@ -270,7 +270,7 @@ async def manage(
         label: Label/category name (required for label/unlabel).
         folder: Folder name (required for move, O365 only).
         dry_run: Preview actions without executing (default false).
-        thread: Apply to every message in the thread, one call (Gmail only).
+        thread: Apply to every message in the thread (Gmail, O365).
     """
     return await commands.manage_message(
         action=action,

@@ -76,7 +76,7 @@ def _append_commands(lines: list[str]) -> None:
     lines.append("  ts4k status                                     Health, stats, efficiency")
     lines.append("  Access levels: readonly (default), modify (manage), draft (create drafts). Set via: ts4k src add PREFIX PROVIDER level=modify")
     lines.append("  Refs: listings assign numbers (1, 2, ...) — use with get/thread/manage. Refs accumulate across calls.")
-    lines.append("  --threads: one row per thread (refs resolve to threads). --thread on manage acts on the whole thread (Gmail).")
+    lines.append("  --threads: one row per thread (refs resolve to threads). --thread on manage acts on the whole thread (Gmail, O365).")
     lines.append("  list refs are global: get N. list/whatsnew -k refs are keyed: get -k KEY N")
     lines.append("  IDs use prefix:id format: g:abc123, o:AAM..., w:3EB...")
     lines.append("  --since: 2d, 6h, 1w, ISO date, or 'all'. --from: sender address. --domain: sender domain.")
@@ -199,7 +199,7 @@ def skill_reference(level: str = "basic") -> str:
         "get REF [-k KEY]|Read message. get 3 (list ref) | get 7 -k life (whatsnew/list -k ref) | get g:abc123 (native ID, no -k). No --source on get.\n"
         "thread [-k KEY] REF|Read thread (e.g. thread 5)\n"
         "overview [--source S] [--contact C] [--period P]|Cache summary\n"
-        "manage ACTION ID [-k KEY] [--label L] [--folder F] [--thread] [--dry-run]|Manage mailbox (requires level=modify; --thread acts on the whole Gmail thread)\n"
+        "manage ACTION ID [-k KEY] [--label L] [--folder F] [--thread] [--dry-run]|Manage mailbox (requires level=modify; --thread acts on the whole thread (Gmail, O365))\n"
         "draft create -s S --to ADDR --subject SUBJ --body TEXT [--reply-to ID]|Create draft (requires level=draft)\n"
         "send -s S --to JID/PHONE --body TEXT|WhatsApp text (level=send), auto-prefixed \U0001F916, only 1-1 chats where you sent 5+ msgs. --reply-to REF replaces --to\n"
         "cal [today|tomorrow|week] [-s SOURCE]|Calendar events (default: today)\n"

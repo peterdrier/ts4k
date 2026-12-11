@@ -342,28 +342,28 @@ class TestManageThread:
         mock_adapter.modify_thread.assert_not_awaited()
 
     @pytest.mark.asyncio
-    async def test_non_gmail_source_gets_clear_error(self, monkeypatch, tmp_path):
-        """O365 has no thread equivalent — say so, don't half-do it."""
+    async def test_source_without_threads_gets_clear_error(self, monkeypatch, tmp_path):
+        """GitHub has no thread equivalent — say so, don't half-do it."""
         monkeypatch.setenv("TS4K_CONFIG_DIR", str(tmp_path))
         from ts4k.state import sources
 
         monkeypatch.setattr(sources, "_CONFIG_DIR", tmp_path)
         monkeypatch.setattr(sources, "_SOURCES_FILE", tmp_path / "sources.json")
-        sources.add("o", provider="o365", client_id="cid", level="modify")
+        sources.add("gh", provider="github", token="t")
 
-        from ts4k.adapters.o365 import O365Adapter, O365AdapterConfig
+        from ts4k.adapters.github import GitHubAdapter
 
-        adapter = O365Adapter(O365AdapterConfig(client_id="cid", level="modify"), prefix="o")
-        adapter.connect = AsyncMock()
-        adapter.disconnect = AsyncMock()
-        adapter.read_message = AsyncMock(return_value={"id": "o:abc", "thread_id": "o:conv"})
+        adapter = AsyncMock(spec=GitHubAdapter)
+        adapter.__aenter__.return_value = adapter
+        adapter.read_message.return_value = {"id": "gh:abc", "thread_id": "gh:conv"}
+        adapter.modify_thread.side_effect = NotImplementedError("no threads")
 
         with patch("ts4k.commands._make_adapter", return_value=adapter), \
                 patch("ts4k.commands.cache.get_message", return_value=None):
-            result = await manage_message(action="archive", msg_id="o:abc", thread=True)
+            result = await manage_message(action="archive", msg_id="gh:abc", thread=True)
 
         assert "thread operations not supported" in result
-        assert "'o'" in result
+        assert "'gh'" in result
 
     @pytest.mark.asyncio
     async def test_message_level_path_is_unchanged(self, gmail_source):
