@@ -426,8 +426,11 @@ class _WaListStub:
     async def __aexit__(self, *args):
         return False
 
-    async def whatsnew(self, since=None, sender=None, domain=None, count=200):
-        return self._messages
+    async def require_connected(self):
+        pass
+
+    async def message_pages(self, since, size):
+        yield self._messages
 
     async def list_messages(self, query=None, count=20, page_token=None,
                              sender=None, domain=None):
