@@ -121,6 +121,7 @@ def _make_whatsapp(prefix: str, cfg: dict[str, Any]) -> WhatsAppAdapter | None:
         return WhatsAppAdapter(
             WhatsAppAdapterConfig(
                 transport="stdio", server_command=cmd, server_cwd=cwd,
+                bridge_store=cfg.get("bridge_store"),
                 level=cfg.get("level"),
             ),
             prefix=prefix,
@@ -131,6 +132,7 @@ def _make_whatsapp(prefix: str, cfg: dict[str, Any]) -> WhatsAppAdapter | None:
             bridge_url=cfg.get("bridge_url") or wa_bridge_auth.DEFAULT_BRIDGE_URL,
             bridge_token=cfg.get("bridge_token"),
             bridge_token_file=cfg.get("bridge_token_file"),
+            bridge_store=cfg.get("bridge_store"),
             level=cfg.get("level"),
         ),
         prefix=prefix,

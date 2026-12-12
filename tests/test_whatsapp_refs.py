@@ -52,8 +52,10 @@ def test_refs_distinguish_same_id_in_one_listing_and_across_listings(tmp_path):
 
 
 @pytest.mark.asyncio
-async def test_scoped_refs_read_target_and_pass_exact_media_key(monkeypatch):
-    adapter = WhatsAppAdapter(WhatsAppAdapterConfig(), prefix="x")
+async def test_scoped_refs_read_target_and_pass_exact_media_key(monkeypatch, tmp_path):
+    adapter = WhatsAppAdapter(WhatsAppAdapterConfig(bridge_store=str(tmp_path)), prefix="x")
+    (tmp_path / LID).mkdir()
+    (tmp_path / LID / "sample.jpg").write_bytes(b"test")
     calls = []
 
     async def call_tool(name, arguments):
@@ -63,7 +65,7 @@ async def test_scoped_refs_read_target_and_pass_exact_media_key(monkeypatch):
                 "message": _message(arguments["chat_jid"], content="target"),
                 "before": [_message(PHONE, "previous", content="neighbor")],
             })
-        return json.dumps({"success": True, "file_path": "/store/media/sample.jpg"})
+        return json.dumps({"success": True, "file_path": f"/app/store/{LID}/sample.jpg"})
 
     monkeypatch.setattr(adapter, "_call_tool", call_tool)
 

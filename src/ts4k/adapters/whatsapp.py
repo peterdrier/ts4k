@@ -27,11 +27,13 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
+import os
 import re
 from collections.abc import AsyncIterator
 from contextlib import AsyncExitStack
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta, timezone
+from pathlib import Path, PurePosixPath
 from typing import Any
 
 import httpx
@@ -74,6 +76,9 @@ class WhatsAppAdapterConfig:
 
     # Access level; level=send enables send_text (see "Sending" below).
     level: str | None = None
+    # Host path for the bridge's mounted store. Needed only when it cannot
+    # be located via the source's store/api_token or stdio checkout.
+    bridge_store: str | None = None
 
 
 # ---------------------------------------------------------------------------
@@ -661,7 +666,7 @@ class WhatsAppAdapter(BaseAdapter):
         """
         msg = await self.read_message(msg_id)
         chat_jid = msg.get("chat_jid", "")
-        if not chat_jid:
+        if not _CHAT_JID.fullmatch(chat_jid):
             return {
                 "success": False,
                 "file_path": None,
@@ -676,11 +681,54 @@ class WhatsAppAdapter(BaseAdapter):
         if not items:
             return {"success": False, "file_path": None, "message": "No response from bridge"}
         data = items[0]
+        if data.get("success") is True:
+            path = self._local_media_path(data.get("file_path") or "", chat_jid)
+            if path is None:
+                return {"success": False, "file_path": None,
+                        "message": "Media unavailable in this chat's local bridge store. "
+                                   "Check the bridge_store path or mount."}
+            data["file_path"] = str(path)
         return {
-            "success": bool(data.get("success")),
+            "success": data.get("success") is True,
             "file_path": data.get("file_path"),
             "message": data.get("message", ""),
         }
+
+    def _local_media_path(self, reported: str, chat_jid: str) -> Path | None:
+        """Translate Docker paths using a local trust root, never a server-selected root."""
+        cfg = self._config
+        if cfg.bridge_store:
+            store = Path(cfg.bridge_store).expanduser()
+        elif cfg.transport == "stdio" and cfg.server_cwd:
+            store = Path(cfg.server_cwd).expanduser().parent / "whatsapp-bridge" / "store"
+        else:
+            token_file = cfg.bridge_token_file or os.environ.get("WHATSAPP_API_TOKEN_FILE", "")
+            token = Path(token_file).expanduser().resolve()
+            if token.name != "api_token" or token.parent.name != "store":
+                return None
+            store = token.parent
+
+        chat = chat_jid.replace(":", "_")
+        # Native builds return host paths. Compose mounts the same store
+        # under /app/store. Never copy a token, a database or another chat.
+        container = PurePosixPath(reported)
+        if container.is_relative_to("/app/store"):
+            parts = container.relative_to("/app/store").parts
+        else:
+            try:
+                parts = Path(reported).relative_to(store).parts
+            except ValueError:
+                return None
+        if (not parts or parts[:-1] not in ((chat,), ("thumbnails", chat))
+                or parts[-1] in (".", "..") or any(c in parts[-1] for c in "\\:\0")):
+            return None
+        try:
+            candidate = store.resolve().joinpath(*parts)
+            if candidate.resolve(strict=True) == candidate and candidate.is_file():
+                return candidate
+        except (OSError, RuntimeError, ValueError):
+            pass
+        return None
 
     async def send_text(self, to: str, body: str, media_path: str | None = None) -> dict:
         """Send a text message via the bridge's POST /api/send (CLI only).

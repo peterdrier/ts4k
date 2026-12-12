@@ -120,6 +120,8 @@ Repeat the same command until the backlog is clear. The first call for a new key
 
 Use the listing key with short refs, for example `ts4k get -k daily 3`. Full message references have the form `w:<chat_jid>/<message_id>`. The original chat ID distinguishes unrelated messages that share an ID, including in media and reply lookups. Older message-only IDs still work when unambiguous. For a historical review without moving a poll position, use `ts4k list -s w --since 14d -n 200`.
 
+For `get --media`, ts4k needs filesystem access to the bridge store. It maps the Docker path `/app/store` to the host directory containing `store/api_token`. If the token is elsewhere, configure `bridge_store=/path/to/whatsapp-bridge/store` on the source. Only files within the requested chat's media or thumbnail directory are accepted.
+
 ## Authentication
 
 There is no OAuth, no cloud credential, and no login flow. Two separate things authenticate:
