@@ -205,8 +205,8 @@ async def test_phone_resolves_to_the_exact_chat_checked(monkeypatch):
     assert posts[0]["recipient"] == JID
 
 
-async def test_history_under_an_alias_jid_does_not_count(monkeypatch):
-    """Own messages in the LID chat do not qualify the phone-number JID."""
+async def test_history_under_an_unverified_alias_does_not_count(monkeypatch):
+    """Without a verified link, only exact direct history can qualify."""
     lid = "123456789012345@lid"
     adapter, _, posts = _adapter(monkeypatch, {lid: _rows(lid, 50)})
     with pytest.raises(PermissionError, match="found 0"):
@@ -278,6 +278,24 @@ async def test_reply_only_uses_exact_scoped_message_on_same_account(ts4k_config,
     assert not calls and not posts
     assert (await commands.send_message("w", "hi", reply_to="1", ref_table=refs)).startswith("sent|")
     assert posts == [{"recipient": JID, "message": BOT_PREFIX + "hi"}]
+
+
+@pytest.mark.parametrize("jid", ["34600123456", "34600123456@g.us", "status@broadcast"])
+async def test_reply_cannot_reinterpret_bare_or_group_id_as_phone(ts4k_config, monkeypatch, jid):
+    sources.add("w", provider="whatsapp", level="send")
+    adapter, calls, posts = _adapter(monkeypatch, {JID: _rows(JID, 5)})
+
+    async def noop():
+        pass
+
+    async def read(name, args):
+        return json.dumps({"message": {"chat_jid": jid, "id": "m1"}})
+
+    monkeypatch.setattr(adapter, "connect", noop)
+    monkeypatch.setattr(adapter, "_call_tool", read)
+    monkeypatch.setattr(commands, "_make_adapter", lambda *args: adapter)
+    assert (await commands.send_message("w", "hi", reply_to="w:m1")).startswith("Error")
+    assert not calls and not posts
 
 
 # -- surface: CLI only ------------------------------------------------------------------

@@ -1020,14 +1020,17 @@ async def send_message(
     try:
         async with adapter:
             if reply_to:
+                from ts4k.adapters.whatsapp import recipient_jid
                 target = _resolve_ref(reply_to, ref_table)
                 if (":" not in target or _prefix_from_id(target, _ensure_sources()) != source
                         or not target.removeprefix(f"{source}:")):
                     return f"Error: --reply-to must resolve to a message from {source!r}"
                 msg = await adapter.read_message(target)
                 to = msg.get("chat_jid", "")
-                if not to:
-                    return f"Error: could not resolve the chat for {reply_to!r}"
+                # A reply has to identify the original direct chat, including
+                # its namespace. Only an explicit --to can be a phone number.
+                if not to or "@" not in to or recipient_jid(to) != to:
+                    return f"Error: could not resolve a direct chat for {reply_to!r}"
             if check_only:
                 from ts4k.adapters.whatsapp import MIN_OWN_MESSAGES
                 from ts4k.core.levels import AccessLevel, parse_level
