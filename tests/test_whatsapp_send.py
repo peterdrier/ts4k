@@ -1,6 +1,6 @@
 """WhatsApp send guardrails (CLI-only, text-only, allowlisted, robot-prefixed).
 
-All mocked: the bridge's read tools via ``_call_tool`` and ``/api/send`` via
+All mocked: bridge history and health via ``_api_get`` and ``/api/send`` via
 ``_post_send`` or an httpx MockTransport.  Nothing here touches a network.
 """
 
@@ -12,7 +12,7 @@ import httpx
 import pytest
 
 from ts4k import commands, server
-from ts4k.adapters import wa_bridge_auth, whatsapp
+from ts4k.adapters import wa_bridge_auth
 from ts4k.adapters.whatsapp import (
     BOT_PREFIX,
     MIN_OWN_MESSAGES,
@@ -37,17 +37,22 @@ def _adapter(monkeypatch, history: dict[str, str] | None = None, level: str | No
     calls: list[tuple[str, dict]] = []
     posts: list[dict] = []
 
-    async def fake_call_tool(name, arguments):
-        calls.append((name, arguments))
-        if name == "list_messages" and arguments.get("page", 0) == 0:
-            return (history or {}).get(arguments["chat_jid"], "")
-        return ""
+    async def fake_get(path, **params):
+        calls.append((path, params))
+        if path == "/api/health":
+            return httpx.Response(204)
+        assert path == "/api/direct-history"
+        jid = params["jid"]
+        rows = (history or {}).get(jid, "")
+        own = {m["id"] for m in map(json.loads, rows.splitlines())
+               if m["chat_jid"] == jid and m["is_from_me"] is True}
+        return httpx.Response(200, json={"jid": jid, "own_messages": len(own)})
 
     async def fake_post(payload):
         posts.append(payload)
         return {"success": True, "message": "Message sent"}
 
-    monkeypatch.setattr(adapter, "_call_tool", fake_call_tool)
+    monkeypatch.setattr(adapter, "_api_get", fake_get)
     monkeypatch.setattr(adapter, "_post_send", fake_post)
     return adapter, calls, posts
 
@@ -184,10 +189,7 @@ async def test_threshold_met_is_allowed(monkeypatch):
     result = await adapter.send_text(JID, "hi")
     assert result["chat_jid"] == JID
     assert len(posts) == 1
-    assert calls[0] == ("list_messages", {
-        "chat_jid": JID, "limit": whatsapp._ALLOWLIST_PAGE_SIZE, "page": 0,
-        "include_context": False,
-    })
+    assert calls == [("/api/direct-history", {"jid": JID}), ("/api/health", {})]
 
 
 async def test_lid_chat_is_checked_and_sent_as_is(monkeypatch):
@@ -219,16 +221,63 @@ async def test_rows_from_another_chat_are_not_counted(monkeypatch):
     assert posts == []
 
 
-async def test_own_messages_count_across_pages(monkeypatch):
-    adapter = WhatsAppAdapter(WhatsAppAdapterConfig(level="send"))
-    size = whatsapp._ALLOWLIST_PAGE_SIZE
-    pages = [_rows(JID, 2, theirs=size - 2), _rows(JID, MIN_OWN_MESSAGES - 2)]
+@pytest.mark.parametrize("reply", [
+    {"jid": "111111@lid", "own_messages": 10},
+    {"jid": JID, "own_messages": "5"},
+    {"jid": JID, "own_messages": True}, None, {}, [],
+])
+async def test_bad_history_never_authorizes_a_send(monkeypatch, reply):
+    adapter, _, posts = _adapter(monkeypatch)
 
-    async def fake_call_tool(name, arguments):
-        return pages[arguments["page"]]
+    async def fake_get(path, **params):
+        return httpx.Response(200, content=json.dumps(reply))
 
-    monkeypatch.setattr(adapter, "_call_tool", fake_call_tool)
-    assert await adapter._own_message_count(JID) == MIN_OWN_MESSAGES
+    monkeypatch.setattr(adapter, "_api_get", fake_get)
+    with pytest.raises(PermissionError):
+        await adapter.send_text(JID, "hi")
+    assert posts == []
+
+
+@pytest.mark.parametrize("failed", ["/api/direct-history", "/api/health"])
+async def test_no_send_without_live_verification(monkeypatch, failed):
+    adapter, _, posts = _adapter(monkeypatch)
+
+    async def fake_get(path, **params):
+        if path == failed:
+            return httpx.Response(503)
+        return httpx.Response(200, json={"jid": JID, "own_messages": 100})
+
+    monkeypatch.setattr(adapter, "_api_get", fake_get)
+    with pytest.raises((PermissionError, RuntimeError)):
+        await adapter.send_text(JID, "hi")
+    assert posts == []
+
+
+async def test_reply_only_uses_exact_scoped_message_on_same_account(ts4k_config, monkeypatch):
+    from ts4k.state.refs import RefTable
+
+    for source in ("w", "w:other"):
+        sources.add(source, provider="whatsapp", level="send")
+    refs = RefTable()
+    refs.assign([{"id": "w:m1", "source": "w", "chat_jid": JID}])
+    adapter, calls, posts = _adapter(monkeypatch, {JID: _rows(JID, 5)})
+
+    async def noop():
+        pass
+
+    async def read(name, args):
+        assert name == "get_message_context"
+        assert args == {"chat_jid": JID, "message_id": "m1", "before": 0, "after": 0}
+        return json.dumps({"message": {"chat_jid": JID, "id": "m1"}})
+
+    monkeypatch.setattr(adapter, "connect", noop)
+    monkeypatch.setattr(adapter, "_call_tool", read)
+    monkeypatch.setattr(commands, "_make_adapter", lambda *args: adapter)
+    for bad in ("2", "g:abc", "w:other:abc"):
+        assert (await commands.send_message("w", "hi", reply_to=bad, ref_table=refs)).startswith("Error")
+    assert not calls and not posts
+    assert (await commands.send_message("w", "hi", reply_to="1", ref_table=refs)).startswith("sent|")
+    assert posts == [{"recipient": JID, "message": BOT_PREFIX + "hi"}]
 
 
 # -- surface: CLI only ------------------------------------------------------------------
@@ -262,3 +311,27 @@ def test_mcp_server_exposes_no_send_tool():
 async def test_mcp_admin_passthrough_refuses_send():
     out = await server._run_cli_command(f"send -s w --to {JID} --body hi")
     assert "not an admin command" in out
+
+
+@pytest.mark.parametrize("level,own,outcome", [
+    ("readonly", 10, "blocked"), ("send", 4, "blocked"), ("send", 5, "eligible"),
+])
+async def test_cli_preflight_cannot_post(ts4k_config, monkeypatch, capsys, level, own, outcome):
+    from ts4k.cli import _build_parser
+
+    sources.add("w", provider="whatsapp", level=level)
+    adapter, _, posts = _adapter(monkeypatch, {JID: _rows(JID, own)}, level)
+
+    async def noop():
+        pass
+
+    monkeypatch.setattr(adapter, "connect", noop)
+    monkeypatch.setattr(commands, "_make_adapter", lambda *args: adapter)
+    parser = _build_parser()
+    argv = ["send", "-s", "w", "--check", "--to", JID]
+    args = parser.parse_args(argv)
+    await args.func(args)
+    assert f"|level={level}|{outcome}|nothing sent" in capsys.readouterr().out
+    with pytest.raises(SystemExit):
+        parser.parse_args(argv + ["--body", "hello"])
+    assert not posts

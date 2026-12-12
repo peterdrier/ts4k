@@ -7,8 +7,8 @@ Unlike Gmail and O365, WhatsApp doesn't have an official API for personal accoun
 ## Prerequisites
 
 - Python 3.12+ with ts4k installed (`pip install -e .`)
-- Python 3.11+ for the whatsapp-mcp server
-- Go 1.21+ (for the WhatsApp bridge that populates the database)
+- Go 1.26+ for a native build of the WhatsApp bridge
+- Python for the optional stdio fallback
 - A WhatsApp account with an active phone
 
 ## Architecture
@@ -37,7 +37,7 @@ cd whatsapp-mcp
 The Go bridge connects to WhatsApp and syncs messages into a SQLite database.
 
 ```bash
-cd bridge
+cd whatsapp-bridge
 go build -o whatsapp-bridge .
 ./whatsapp-bridge
 ```
@@ -48,11 +48,11 @@ On first run, it displays a QR code in the terminal. Scan it with your phone:
 2. Go to **Settings > Linked Devices > Link a Device**
 3. Scan the QR code
 
-The bridge starts syncing messages into `bridge/store/messages.db`. Keep it running (or set it up as a service) to keep the database current.
+The bridge syncs messages into `whatsapp-bridge/store/messages.db`. Keep it running to keep the database current.
 
 ## Step 3: Verify the Database Exists
 
-Step 2 left you in `whatsapp-mcp/bridge`; these paths are relative to it.
+Run the following checks from `whatsapp-mcp/whatsapp-bridge`.
 
 Make sure the SQLite database was created by the bridge:
 
@@ -60,15 +60,16 @@ Make sure the SQLite database was created by the bridge:
 ls store/messages.db
 ```
 
-If the file exists, the bridge is working. You can also check message count:
+The file can remain readable after a disconnect. Check the session and archive separately.
 
 ```bash
+./whatsapp-bridge --healthcheck
 sqlite3 store/messages.db "SELECT COUNT(*) FROM messages;"
 ```
 
 ## Step 4: Find the Bridge Key
 
-On first run the bridge mints a shared secret at `bridge/store/api_token` and never prints it again. It is an HMAC key, not a password: ts4k signs each request with it, and the key itself never crosses the wire.
+On first run the bridge creates a shared secret at `whatsapp-bridge/store/api_token`. ts4k uses it to sign requests locally.
 
 ```bash
 ls -l store/api_token
@@ -77,7 +78,7 @@ ls -l store/api_token
 ## Step 5: Register the Source
 
 ```bash
-ts4k src add w whatsapp bridge_token_file=/path/to/whatsapp-mcp/bridge/store/api_token
+ts4k src add w whatsapp bridge_token_file=/path/to/whatsapp-mcp/whatsapp-bridge/store/api_token
 ```
 
 `bridge_url` defaults to `http://127.0.0.1:18741/mcp`. Set it only if the bridge listens elsewhere:
@@ -85,7 +86,7 @@ ts4k src add w whatsapp bridge_token_file=/path/to/whatsapp-mcp/bridge/store/api
 ```bash
 ts4k src add w whatsapp \
   bridge_url=http://127.0.0.1:18741/mcp \
-  bridge_token_file=/path/to/bridge/store/api_token
+  bridge_token_file=/path/to/whatsapp-bridge/store/api_token
 ```
 
 If ts4k runs on a different machine from the bridge, copy the key to a file on that machine and point `bridge_token_file` at it, or export `WHATSAPP_API_TOKEN` in that environment:
@@ -111,10 +112,13 @@ ts4k auth --check          # reports whether the bridge key resolves
 ## Step 6: Verify It Works
 
 ```bash
-ts4k wn --source w
+ts4k status
+ts4k wn daily --source w -n 50
 ```
 
-You should see your recent WhatsApp messages.
+Repeat the same command until the backlog is clear. The first call for a new key covers seven days. The newest messages appear first. While older messages remain, ts4k remembers which chat and message IDs it already displayed. Once caught up, it retains only the IDs at the newest second. This lets two messages share a timestamp without one hiding the other. A disconnected or failed poll leaves the WhatsApp position unchanged. Archived messages remain available through the running bridge.
+
+Use the listing key with short refs, for example `ts4k get -k daily 3`. Full message references have the form `w:<chat_jid>/<message_id>`. The original chat ID distinguishes unrelated messages that share an ID, including in media and reply lookups. Older message-only IDs still work when unambiguous. For a historical review without moving a poll position, use `ts4k list -s w --since 14d -n 200`.
 
 ## Authentication
 
@@ -124,6 +128,8 @@ There is no OAuth, no cloud credential, and no login flow. Two separate things a
 - **ts4k → bridge**: challenge-response over the shared key. Each request goes out unsigned, the bridge answers `401` with a single-use nonce, and ts4k re-sends an HMAC over the method, path, nonce and body — over a fresh connection. Nothing replayable is ever sent, so capturing a request buys an attacker only that one request.
 
 ## Sending
+
+Run `ts4k send -s w --reply-to 3 -k daily --check` to check the destination, verified outgoing count and source permission. This works on a read-only source, accepts no body and sends nothing.
 
 Off by default. An agent that reads messages and can send can be steered by an incoming message into exfiltrating the archive, so the bridge keeps send off its MCP surface and ts4k keeps it CLI-only (no MCP tool). To enable, re-add the source with `level=send`:
 
@@ -136,7 +142,7 @@ Guardrails, enforced in the adapter and failing closed:
 
 - **Text only** — no media; a media path would be a bridge filesystem path, i.e. an exfil route.
 - **🤖 prefix** — every message starts with "🤖 " (not doubled if already there).
-- **Allowlist** — 1-1 chats only (no groups, broadcast, status or newsletters), and only chats where you have sent at least 5 messages yourself. Checked live against that exact chat JID; names are never resolved, and history under a different JID (e.g. a LID alias) does not count — use the JID from listings.
+- **Allowlist** — Direct chats need five distinct outgoing message IDs. The signed `GET /api/direct-history` endpoint counts the addressed chat and a partner only when WhatsApp verifies a unique link in both directions. The original destination stays unchanged. Groups, broadcasts, status and newsletters are excluded. Names or matching digits cannot establish an identity. An older bridge missing this endpoint cannot authorize a send.
 - **HTTP transport only** — sends over the bridge's authenticated `POST /api/send`.
 
 ## Rollback to the stdio server
@@ -162,7 +168,7 @@ cd ../whatsapp-mcp-server && uv sync   # from bridge/; use the repo root otherwi
 On the default HTTP transport the bridge **is** the MCP endpoint, so it has to be running for every query — not just to receive new messages. With it stopped, ts4k gets connection-refused rather than stale-but-usable results. Run it as a systemd service (Linux) or a startup task.
 
 ```bash
-cd bridge && ./whatsapp-bridge
+cd whatsapp-bridge && ./whatsapp-bridge
 ```
 
 Only the [stdio rollback](#rollback-to-the-stdio-server) can read the database while the bridge is down: there the Python server opens the SQLite file itself, so queries return whatever was last synced.
@@ -174,13 +180,13 @@ WhatsApp messages come from a local database, so they're already fast to query. 
 ## Troubleshooting
 
 **"Connection refused"**
-The bridge is not running, or is not listening on `bridge_url`. Start it (`cd bridge && ./whatsapp-bridge`) and check the port with `curl -i http://127.0.0.1:18741/mcp -X POST` — a healthy bridge answers `401` with a `WWW-Authenticate: HMAC-SHA256` header.
+Check the bridge process and `bridge_url`. Start the service and run `ts4k status`. An HTTP 401 challenge from the port by itself only shows that the listener responds.
 
 **HTTP 401 from the bridge**
 ts4k has no key, or the wrong one. `ts4k auth --check` says whether one resolves at all; if it does, confirm `bridge_token_file` points at the `store/api_token` of the bridge you are actually talking to. The key is regenerated if that file is deleted, which invalidates every client holding the old one.
 
 **"No messages found"**
-Make sure the Go bridge has run at least once and the SQLite database exists at `bridge/store/messages.db`. Check that it has rows: `sqlite3 bridge/store/messages.db "SELECT COUNT(*) FROM messages;"`.
+Check the session with `ts4k status`, then check the archive from the repository root with `sqlite3 whatsapp-bridge/store/messages.db "SELECT COUNT(*) FROM messages;"`.
 
 **QR code expired**
 The QR code is valid for about 60 seconds. Run the bridge again to get a new one.

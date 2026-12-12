@@ -28,9 +28,10 @@ import asyncio
 import json
 import logging
 import re
+from collections.abc import AsyncIterator
 from contextlib import AsyncExitStack
 from dataclasses import dataclass, field
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from typing import Any
 
 import httpx
@@ -89,8 +90,7 @@ class WhatsAppAdapterConfig:
 
 BOT_PREFIX = "\U0001F916 "  # robot face + space
 MIN_OWN_MESSAGES = 5
-_ALLOWLIST_PAGE_SIZE = 200
-_ALLOWLIST_MAX_PAGES = 10
+_BRIDGE_PAGE_SIZE = 1000
 
 # 1-1 chats only: a phone-number JID or a LID.  Groups (@g.us), broadcast
 # lists, status@broadcast, newsletters and device-qualified JIDs all fail.
@@ -167,6 +167,7 @@ def _wa_msg_to_dict(msg: dict, prefix: str) -> dict:
     is_from_me = msg.get("is_from_me", False)
     chat_jid = msg.get("chat_jid") or ""
     chat_name = _chat_label(chat_jid, msg.get("chat_name"))
+    is_direct = chat_jid.endswith(("@s.whatsapp.net", "@lid"))
     alias = None
 
     # Upstream MCP resolves most names via its SQLite DB.
@@ -176,14 +177,15 @@ def _wa_msg_to_dict(msg: dict, prefix: str) -> dict:
         alias = contacts.resolve(f"{prefix}:{sender_jid}")
         if alias:
             sender_name = alias
-        elif msg.get("chat_name") and not sender_jid.endswith("@g.us"):
-            sender_name = msg["chat_name"]
+        elif is_direct and chat_name:
+            sender_name = chat_name
         else:
             sender_name = sender_jid
 
     if is_from_me:
         sender_name = "Me"
-    elif chat_jid.endswith("@g.us") and sender_jid.split("@")[0] == chat_jid.split("@")[0]:
+    elif (chat_jid.endswith("@g.us")
+          and sender_jid in (chat_jid, chat_jid.split("@", 1)[0])):
         # A system notice authored by the group itself, so a name on the
         # sender is the group's.  If the chat is called something else, the
         # two arrived swapped: that "chat name" is the member.
@@ -192,11 +194,12 @@ def _wa_msg_to_dict(msg: dict, prefix: str) -> dict:
             sender_name, chat_name = chat_name, group
         else:
             sender_name = "System"
-    elif (chat_jid.endswith(("@s.whatsapp.net", "@lid"))
-          and not alias and _is_name(chat_name)):
+    elif is_direct and not alias and _is_name(chat_name):
         # In a 1-1 chat the other party is the chat.  The bridge's sender
         # lookup can return an unrelated label.
         sender_name = chat_name
+    elif not is_direct and not sender_jid and sender_name == chat_name:
+        sender_name = ""
 
     result: dict[str, Any] = {
         "id": f"{prefix}:{msg.get('id', '')}",
@@ -226,14 +229,14 @@ def parse_list_messages_response(text: str, prefix: str) -> list[dict]:
     return [_wa_msg_to_dict(msg, prefix) for msg in items if msg.get("id")]
 
 
-def _parse_ndjson(text: str) -> list[dict]:
+def _parse_ndjson(text: str, *, strict: bool = False) -> list[dict]:
     """Parse newline-delimited JSON (one JSON object per line).
 
     FastMCP returns each dataclass as a separate content block, which
     _call_tool joins with newlines.
     """
     items: list[dict] = []
-    for line in text.strip().splitlines():
+    for line in text.strip().split("\n"):
         line = line.strip()
         if not line:
             continue
@@ -243,9 +246,14 @@ def _parse_ndjson(text: str) -> list[dict]:
                 items.extend(obj)
             else:
                 items.append(obj)
-        except json.JSONDecodeError:
+        except json.JSONDecodeError as exc:
+            if strict:
+                raise ValueError("Invalid WhatsApp listing") from exc
             continue
-    return conform(items, [_PAYLOAD])
+    parsed = conform(items, [_PAYLOAD])
+    if strict and len(parsed) != len(items):
+        raise ValueError("Invalid WhatsApp listing item")
+    return parsed
 
 
 def parse_list_chats_response(text: str, prefix: str) -> list[dict]:
@@ -279,6 +287,11 @@ def parse_list_chats_response(text: str, prefix: str) -> list[dict]:
 
 def parse_message_context_response(text: str, prefix: str) -> dict:
     """Parse the JSON response from get_message_context."""
+    data = _parse_message_context(text)
+    return _message_context_to_dict(data, prefix) if data else {}
+
+
+def _parse_message_context(text: str) -> dict:
     items = _parse_ndjson(text)
     if not items:
         logger.warning("Failed to parse message_context response")
@@ -289,6 +302,11 @@ def parse_message_context_response(text: str, prefix: str) -> dict:
     if not isinstance(target, dict) or not target.get("id"):
         logger.warning("Message context response has no message")
         return {}
+    return data
+
+
+def _message_context_to_dict(data: dict, prefix: str) -> dict:
+    target = data["message"]
     before = data.get("before", [])
     after = data.get("after", [])
 
@@ -309,6 +327,19 @@ def parse_message_context_response(text: str, prefix: str) -> dict:
 # ---------------------------------------------------------------------------
 # Adapter
 # ---------------------------------------------------------------------------
+
+
+_CHAT_JID = re.compile(r"[\w:.+-]+@[A-Za-z0-9][A-Za-z0-9.-]*", re.ASCII)
+_SCOPED_MESSAGE_ID = re.compile(r"[^/@\\|\s\x00-\x1f\x7f]+")
+
+
+def _split_message_ref(raw_ref: str) -> tuple[str | None, str]:
+    chat_jid, separator, raw_id = raw_ref.partition("/")
+    if not separator:
+        return None, raw_ref
+    if not _CHAT_JID.fullmatch(chat_jid) or not _SCOPED_MESSAGE_ID.fullmatch(raw_id):
+        raise ValueError(f"Invalid WhatsApp message reference: {raw_ref!r}")
+    return chat_jid, raw_id
 
 
 def _flatten(exc: BaseException):
@@ -458,6 +489,56 @@ class WhatsAppAdapter(BaseAdapter):
             )
         return "\n".join(texts)
 
+    async def _api_get(self, path: str, **params: str) -> httpx.Response:
+        url = httpx.URL(wa_bridge_auth.pin_loopback(self._config.bridge_url)).join(path)
+        token = wa_bridge_auth.resolve_bridge_token(
+            self._config.bridge_token, self._config.bridge_token_file
+        )
+        async with wa_bridge_auth.bridge_client_factory(token)() as client:
+            return await client.get(url, params=params, timeout=5)
+
+    async def require_connected(self) -> None:
+        """A readable archive alone says nothing about incoming messages."""
+        if self._config.transport == "http":
+            response = await self._api_get("/api/health")
+            if response.status_code == 204:
+                return
+            if response.status_code != 404:
+                raise RuntimeError(f"WhatsApp session unavailable (HTTP {response.status_code})")
+        # Older bridges and the stdio transport expose connection state in stats.
+        stats = json.loads(await self._call_tool("get_stats", {}))
+        conn = stats.get("connection") if isinstance(stats, dict) else None
+        if not (isinstance(conn, dict) and conn.get("connected") is True
+                and conn.get("logged_in") is True and conn.get("state") == "connected"
+                and conn.get("repair_required") is False):
+            raise RuntimeError("WhatsApp session disconnected or unverified")
+
+    async def message_pages(self, since: str, size: int) -> AsyncIterator[list[dict]]:
+        """Page at a fixed width. Changing the limit changes the bridge offset."""
+        size = min(_BRIDGE_PAGE_SIZE, max(1, size))
+        seen: set[tuple[str, str]] = set()
+        for page in range(1001):  # bridge clamps the page number to 1000
+            text = await self._call_tool("list_messages", {
+                "limit": size, "include_context": False, "after": since, "page": page,
+            })
+            items = _parse_ndjson(text, strict=True)
+            rows = []
+            for item in items:
+                if not item.get("id") or not item.get("chat_jid") or not item.get("timestamp"):
+                    raise ValueError("Incomplete WhatsApp message in listing")
+                datetime.fromisoformat(item["timestamp"])
+                key = (item["chat_jid"], item["id"])
+                if key not in seen:
+                    seen.add(key)
+                    rows.append(_wa_msg_to_dict(item, self.source_prefix))
+            if not rows and len(items) >= size:
+                raise RuntimeError("WhatsApp pagination made no progress")
+            if rows:
+                yield rows
+            if len(items) < size:
+                return
+        raise RuntimeError("WhatsApp pagination limit reached")
+
     # -- BaseAdapter data methods -------------------------------------------
 
     async def whatsnew(
@@ -467,18 +548,17 @@ class WhatsAppAdapter(BaseAdapter):
         domain: str | None = None,
         count: int = 200,
     ) -> list[dict]:
-        # count is accepted for interface parity; the bridge caps at 50.
-        args: dict[str, Any] = {"limit": 50, "include_context": False}
-        if since:
-            args["after"] = since
-        else:
-            # Default: last 24 hours
-            from datetime import timedelta
+        if count <= 0:
+            return []
+        if not since:
             yesterday = datetime.now(timezone.utc) - timedelta(days=1)
-            args["after"] = yesterday.strftime("%Y-%m-%dT%H:%M:%S+00:00")
-
-        text = await self._call_tool("list_messages", args)
-        return parse_list_messages_response(text, self.source_prefix)
+            since = yesterday.strftime("%Y-%m-%dT%H:%M:%S+00:00")
+        rows = []
+        async for batch in self.message_pages(since, count):
+            rows.extend(batch)
+            if len(rows) >= count:
+                break
+        return rows[:count]
 
     async def list_messages(
         self,
@@ -517,16 +597,22 @@ class WhatsAppAdapter(BaseAdapter):
         return parse_list_chats_response(text, self.source_prefix)
 
     async def read_message(self, msg_id: str, prefer_html: bool = False) -> dict:
-        raw_id = self._strip_prefix(msg_id)
-        text = await self._call_tool("get_message_context", {
-            "message_id": raw_id,
-            "before": 0,
-            "after": 0,
-        })
-        ctx = parse_message_context_response(text, self.source_prefix)
-        if ctx.get("messages"):
-            return ctx["messages"][0]
-        raise RuntimeError(f"Message not found: {msg_id}")
+        chat_jid, raw_id = _split_message_ref(self._strip_prefix(msg_id))
+        data = await self._get_message_context(raw_id, chat_jid, count=0)
+        return _wa_msg_to_dict(data["message"], self.source_prefix)
+
+    async def _get_message_context(self, raw_id: str, chat_jid: str | None, count: int) -> dict:
+        args: dict[str, Any] = {"message_id": raw_id, "before": count, "after": count}
+        if chat_jid is not None:
+            args["chat_jid"] = chat_jid
+        data = _parse_message_context(await self._call_tool("get_message_context", args))
+        target = data.get("message", {})
+        if target.get("id") != raw_id or (
+            chat_jid is not None and target.get("chat_jid") != chat_jid
+        ):
+            reference = f"{chat_jid}/{raw_id}" if chat_jid is not None else raw_id
+            raise RuntimeError(f"Message not found: {self.source_prefix}:{reference}")
+        return data
 
     async def read_thread(self, thread_id: str) -> dict:
         """Read conversation context around a message or in a chat.
@@ -534,10 +620,12 @@ class WhatsAppAdapter(BaseAdapter):
         WhatsApp doesn't have threads like Gmail. This returns messages
         around the given message ID (conversation context).
         """
-        raw_id = self._strip_prefix(thread_id)
+        chat_jid, raw_id = _split_message_ref(self._strip_prefix(thread_id))
 
-        # If it looks like a chat JID, list recent messages in that chat
-        if "@" in raw_id:
+        # A bare chat JID requests the latest messages in that chat.
+        if chat_jid is None and "@" in raw_id:
+            if not _CHAT_JID.fullmatch(raw_id):
+                raise ValueError(f"Invalid WhatsApp chat JID: {raw_id!r}")
             text = await self._call_tool("list_messages", {
                 "chat_jid": raw_id,
                 "limit": 20,
@@ -560,16 +648,8 @@ class WhatsAppAdapter(BaseAdapter):
                 "messages": msgs,
             }
 
-        # Otherwise treat as message ID, get surrounding context
-        text = await self._call_tool("get_message_context", {
-            "message_id": raw_id,
-            "before": 10,
-            "after": 10,
-        })
-        context = parse_message_context_response(text, self.source_prefix)
-        if not context:
-            raise RuntimeError(f"Message not found: {thread_id}")
-        return context
+        data = await self._get_message_context(raw_id, chat_jid, count=10)
+        return _message_context_to_dict(data, self.source_prefix)
 
     async def download_media(self, msg_id: str) -> dict:
         """Download the media file attached to a WhatsApp message.
@@ -579,7 +659,6 @@ class WhatsAppAdapter(BaseAdapter):
         See ``BaseAdapter.download_media`` for what the returned
         ``file_path`` means to the caller.
         """
-        raw_id = self._strip_prefix(msg_id)
         msg = await self.read_message(msg_id)
         chat_jid = msg.get("chat_jid", "")
         if not chat_jid:
@@ -590,7 +669,7 @@ class WhatsAppAdapter(BaseAdapter):
             }
 
         text = await self._call_tool("download_media", {
-            "message_id": raw_id,
+            "message_id": self._strip_prefix(msg["id"]),
             "chat_jid": chat_jid,
         })
         items = _parse_ndjson(text)
@@ -620,37 +699,41 @@ class WhatsAppAdapter(BaseAdapter):
         if not body.strip():
             raise ValueError("refusing to send an empty message")
 
-        jid = recipient_jid(to)
-        own = await self._own_message_count(jid)
+        jid, own = await self.check_recipient(to)
         if own < MIN_OWN_MESSAGES:
             raise PermissionError(
                 f"refusing to send to {jid}: not on the allowlist (1-1 chats where "
                 f"you have sent at least {MIN_OWN_MESSAGES} messages yourself; "
-                f"found {own}). Use the exact chat JID from listings."
+                f"found {own} distinct outgoing messages)."
             )
 
         data = await self._post_send({"recipient": jid, "message": with_bot_prefix(body)})
-        if not data.get("success"):
+        if data.get("success") is not True:
             raise RuntimeError(f"bridge refused send: {data.get('message') or '(no details)'}")
         msg_id = data.get("id")
         return {"id": f"{self._prefix}:{msg_id}" if msg_id else "", "chat_jid": jid}
 
+    async def check_recipient(self, to: str) -> tuple[str, int]:
+        """Read-only preflight shared by the CLI check and the guarded send path."""
+        if self._config.transport != "http":
+            raise RuntimeError("WhatsApp send requires transport=http (the bridge API)")
+        jid = recipient_jid(to)
+        own = await self._own_message_count(jid)
+        await self.require_connected()
+        return jid, own
+
     async def _own_message_count(self, chat_jid: str) -> int:
-        """Count messages the user sent in exactly *chat_jid*, stopping at the threshold."""
-        own = 0
-        for page in range(_ALLOWLIST_MAX_PAGES):
-            text = await self._call_tool("list_messages", {
-                "chat_jid": chat_jid,
-                "limit": _ALLOWLIST_PAGE_SIZE,
-                "page": page,
-                "include_context": False,
-            })
-            items = _parse_ndjson(text)
-            own += sum(1 for m in items
-                       if m.get("chat_jid") == chat_jid and m.get("is_from_me") is True)
-            if own >= MIN_OWN_MESSAGES or len(items) < _ALLOWLIST_PAGE_SIZE:
-                break
-        return own
+        """Ask the authenticated bridge for one snapshot of verified direct history."""
+        response = await self._api_get("/api/direct-history", jid=chat_jid)
+        if response.status_code != 200:
+            raise PermissionError(
+                f"Cannot verify WhatsApp direct history (HTTP {response.status_code})"
+            )
+        data = response.json()
+        count = data.get("own_messages") if isinstance(data, dict) else None
+        if type(count) is not int or count < 0 or data.get("jid") != chat_jid:
+            raise PermissionError("Invalid WhatsApp direct history for this recipient")
+        return count
 
     async def _post_send(self, payload: dict[str, str]) -> dict:
         """POST *payload* to /api/send behind the bridge's HMAC challenge."""
@@ -669,7 +752,7 @@ class WhatsAppAdapter(BaseAdapter):
             data = resp.json()
         except ValueError:
             data = None
-        if not isinstance(data, dict):
+        if not resp.is_success or not isinstance(data, dict):
             raise RuntimeError(f"bridge answered HTTP {resp.status_code}: {resp.text[:200]}")
         return data
 

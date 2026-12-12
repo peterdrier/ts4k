@@ -517,7 +517,7 @@ def _build_parser() -> argparse.ArgumentParser:
         description=(
             "Send a WhatsApp text message. Requires level=send on the source. "
             "Text only; every message is prefixed with a robot emoji; only 1-1 "
-            "chats where you have sent 5+ messages yourself."
+            "chats with 5+ distinct outgoing messages. Use --check to verify without sending."
         ),
         epilog=(
             "examples:\n"
@@ -530,7 +530,10 @@ def _build_parser() -> argparse.ArgumentParser:
     sn_to = sn.add_mutually_exclusive_group(required=True)
     sn_to.add_argument("--to", help="1-1 chat JID or phone number (names are not resolved)")
     sn_to.add_argument("--reply-to", help="Message ref/ID; sends to that message's chat")
-    sn.add_argument("--body", required=True, help="Message text")
+    sn_action = sn.add_mutually_exclusive_group(required=True)
+    sn_action.add_argument("--body", help="Message text")
+    sn_action.add_argument("--check", action="store_true",
+                           help="Check direct history and permissions without sending")
     sn.add_argument("--key", "-k", help="Ref key for resolving short refs (e.g. life)")
     sn.set_defaults(func=_cmd_send_async)
 

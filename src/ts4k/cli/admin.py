@@ -19,6 +19,7 @@ from ts4k.state import sources
 
 
 def _cmd_status(args: argparse.Namespace) -> None:
+    sessions = asyncio.run(commands.whatsapp_sessions())
     if getattr(args, "live", False):
         mbox = asyncio.run(
             commands.get_mailbox_stats(
@@ -26,11 +27,12 @@ def _cmd_status(args: argparse.Namespace) -> None:
             )
         )
         print(commands.get_status(
+            sessions=sessions,
             mailbox_stats_data=mbox,
             fmt=getattr(args, "format", "pipe") or "pipe",
         ))
     else:
-        print(commands.get_status())
+        print(commands.get_status(sessions=sessions))
 
 
 def _local_timezone() -> str:

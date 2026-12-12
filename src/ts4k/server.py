@@ -91,7 +91,8 @@ async def whatsnew(
 
     Each key (e.g. "life", "peter") tracks independent read positions
     per source. First run checks last 7 days. Subsequent runs pick up
-    where the previous call left off.
+    where the previous call left off. Repeat with the same key to drain
+    a WhatsApp backlog. A WhatsApp warning means polling was incomplete.
 
     Args:
         key: Watermark key name (e.g. "life", "peter").
@@ -199,7 +200,8 @@ async def status(
     mbox = None
     if live:
         mbox = await commands.get_mailbox_stats(source=source)
-    return commands.get_status(mailbox_stats_data=mbox, fmt=fmt)
+    return commands.get_status(mailbox_stats_data=mbox, fmt=fmt,
+                               sessions=await commands.whatsapp_sessions())
 
 
 @mcp.tool()

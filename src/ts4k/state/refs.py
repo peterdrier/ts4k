@@ -17,6 +17,19 @@ from pathlib import Path
 _REF_PATTERN = re.compile(r"^#?(\d+)$")
 
 
+def message_ref_id(message: dict) -> str:
+    """Use the original WhatsApp chat and message key when both are available."""
+    full_id = message.get("id") or ""
+    chat_jid = message.get("chat_jid")
+    if not chat_jid:
+        return full_id
+    source = message.get("source") or full_id.partition(":")[0]
+    raw_id = full_id.removeprefix(f"{source}:")
+    if not raw_id or raw_id == full_id:
+        return full_id
+    return f"{source}:{chat_jid}/{raw_id}"
+
+
 class RefTable:
     """Short reference table mapping ``N`` → full message ID."""
 
@@ -32,7 +45,7 @@ class RefTable:
         """
         result: dict[str, int] = {}
         for msg in messages:
-            full_id = msg.get("id", "")
+            full_id = message_ref_id(msg)
             if not full_id:
                 continue
             if full_id in self._reverse:
