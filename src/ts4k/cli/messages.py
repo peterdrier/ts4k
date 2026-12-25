@@ -160,6 +160,7 @@ async def _cmd_send_async(args: argparse.Namespace) -> None:
     print(await commands.send_message(
         source=args.source,
         body=args.body,
+        check_only=args.check,
         to=args.to,
         reply_to=args.reply_to,
         ref_table=rt,

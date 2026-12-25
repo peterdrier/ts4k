@@ -31,7 +31,7 @@ from ts4k.core.format import (
 )
 from ts4k.core.normalize import normalize, normalize_headers
 from ts4k.state import cache, filters, media, sources, stats
-from ts4k.state.refs import RefTable
+from ts4k.state.refs import RefTable, message_ref_id
 
 logger = logging.getLogger("ts4k")
 
@@ -246,6 +246,36 @@ def _matches_post_filters(
     return True
 
 
+async def _poll_whatsapp(
+    prefix: str, cfg: dict, since: str, count: int, delivered: dict[str, str],
+    sender: str | None, domain: str | None, filter_config: dict | None,
+) -> list[dict]:
+    """Fetch enough *unseen* rows to see truncation, even across bridge pages."""
+    adapter = _make_adapter(prefix, cfg)
+    if adapter is None:
+        raise RuntimeError("WhatsApp source unavailable")
+    if since in delivered.values():
+        # Bridge 'after' is exclusive, with one-second precision. Replay
+        # the boundary so a later arrival in the same second is visible.
+        since = (datetime.fromisoformat(since) - timedelta(seconds=1)).isoformat()
+    result = []
+    async with adapter:
+        await adapter.require_connected()
+        async for page in adapter.message_pages(since, max(200, count + len(delivered) + 1)):
+            batch = []
+            for entry in page:
+                if message_ref_id(entry) in delivered:
+                    continue
+                msg = _normalize_message(entry)
+                msg.setdefault("snippet", msg.get("body", ""))
+                if _matches_post_filters(msg, sender=sender, domain=domain):
+                    batch.append(msg)
+            result.extend(apply_filters(batch, filter_config) if filter_config else batch)
+            if len(result) > count:
+                break
+    return result
+
+
 async def _fetch_for_source(
     prefix: str, cfg: dict[str, Any], since: str | None, count: int,
     sender: str | None = None, domain: str | None = None,
@@ -361,6 +391,7 @@ async def _fetch_messages(
     domain: str | None = None,
     query: str | None = None,
     threads: bool = False,
+    delivered: dict[str, dict[str, str]] | None = None,
 ) -> CommandResult:
     """Shared fetch layer — parallel fetch, collate, format.
 
@@ -385,31 +416,45 @@ async def _fetch_messages(
 
     tasks: list[asyncio.Task] = []
     task_prefixes: list[str] = []
+    filter_config = filters.get_config() if filter else None
 
     for prefix in active_prefixes:
         cfg = all_cfg.get(prefix)
         if cfg:
-            tasks.append(
-                asyncio.create_task(
-                    _fetch_for_source(prefix, cfg, since[prefix], count,
-                                     sender=sender, domain=domain, query=query)
+            if delivered is not None and cfg.get("provider") == "whatsapp":
+                fetch = _poll_whatsapp(
+                    prefix, cfg, since[prefix], count, delivered.get(prefix, {}),
+                    sender, domain, filter_config,
                 )
-            )
+            else:
+                fetch = _fetch_for_source(prefix, cfg, since[prefix], count,
+                                          sender=sender, domain=domain, query=query)
+            tasks.append(asyncio.create_task(fetch))
             task_prefixes.append(prefix)
 
     if not tasks:
         return CommandResult(error="No sources configured. Run: ts4k src add <prefix> <provider> ...")
 
-    results = await asyncio.gather(*tasks)
+    results = await asyncio.gather(*tasks, return_exceptions=True)
 
     all_messages: list[dict] = []
-    for msgs in results:
+    warnings = []
+    for prefix, msgs in zip(task_prefixes, results):
+        if isinstance(msgs, BaseException):
+            if not isinstance(msgs, Exception) or all_cfg[prefix].get("provider") != "whatsapp":
+                raise msgs
+            logger.warning("[%s] WhatsApp poll failed: %s", prefix, msgs)
+            warnings.append(
+                f"Warning [{prefix}] WhatsApp disconnected or poll failed. "
+                "Archive may be stale. Read position unchanged."
+            )
+            continue
         all_messages.extend(msgs)
 
     all_messages.sort(key=lambda m: m.get("date", ""), reverse=True)
 
-    if filter:
-        all_messages = apply_filters(all_messages, filters.get_config())
+    if filter_config:
+        all_messages = apply_filters(all_messages, filter_config)
 
     total_available = len(all_messages)
     truncated = all_messages[:count]
@@ -425,12 +470,14 @@ async def _fetch_messages(
                 truncated_sources.add(src)
 
     if not truncated:
-        return CommandResult(error="No new messages.")
+        return CommandResult(error="\n".join(warnings) or "No new messages.")
 
     output, ref_map = _format_rows(truncated, fmt, ref_table, threads)
 
     if has_more:
-        output += f"\n--- {remaining} more messages available ---"
+        output += f"\n--- at least {remaining} more messages available ---"
+    if warnings:
+        output += "\n" + "\n".join(warnings)
 
     # Build continuation hint for paginating older results
     continuation_hint = ""
@@ -512,7 +559,11 @@ async def whatsnew(
     from ts4k.state import keyed_watermarks
 
     active_prefixes = _resolve_prefixes(source)
-    saved = keyed_watermarks.get_all(key)
+    if count <= 0:
+        return CommandResult(error="Count must be positive.")
+    saved, delivered = keyed_watermarks.snapshot(key)
+    all_cfg = _ensure_sources()
+    whatsapp = {p for p in active_prefixes if all_cfg.get(p, {}).get("provider") == "whatsapp"}
 
     default_since = (
         datetime.now(timezone.utc) - timedelta(days=7)
@@ -528,23 +579,27 @@ async def whatsnew(
         filter=filter,
         ref_table=ref_table,
         stat_cmd="wn",
+        delivered=delivered,
         sender=sender,
         domain=domain,
         threads=threads,
     )
 
-    # Advance watermarks per source.
-    # Sources that had messages dropped by count truncation advance to the
-    # OLDEST returned message (some overlap, no permanent loss).  Sources
-    # that were fully returned advance to the NEWEST (standard behaviour).
+    # A descending page cannot advance an exclusive lower bound until its
+    # backlog is exhausted. For WhatsApp remember exactly which keys were
+    # displayed, even if another provider consumed some or all of the slots.
     if result._messages:
         truncated_srcs = result._truncated_sources or set()
         oldest: dict[str, str] = {}
         newest: dict[str, str] = {}
+        shown = {p: delivered.get(p, {}).copy() for p in whatsapp}
         for msg in result._messages:
             src = msg.get("source", "")
             date = msg.get("date", "")
             if not src or not date:
+                continue
+            if src in whatsapp:
+                shown[src][message_ref_id(msg)] = date
                 continue
             if src not in oldest or date < oldest[src]:
                 oldest[src] = date
@@ -552,6 +607,15 @@ async def whatsnew(
                 newest[src] = date
 
         new_watermarks: dict[str, str] = {}
+        for src in whatsapp:
+            if src in truncated_srcs:
+                new_watermarks[src] = since_map[src]
+            elif shown[src] != delivered.get(src, {}):
+                last = max(shown[src].values())
+                new_watermarks[src] = last
+                shown[src] = {mid: date for mid, date in shown[src].items() if date == last}
+
+        # Other adapters retain their provider-specific timestamp behavior.
         for src in {*oldest, *newest}:
             if src in truncated_srcs:
                 new_watermarks[src] = oldest[src]
@@ -559,7 +623,9 @@ async def whatsnew(
                 new_watermarks[src] = newest[src]
 
         if new_watermarks:
-            keyed_watermarks.update(key, new_watermarks)
+            keyed_watermarks.update(
+                key, new_watermarks, delivered=shown, expected=(saved, delivered)
+            )
 
     return result
 
@@ -934,10 +1000,11 @@ async def create_draft(
 
 async def send_message(
     source: str,
-    body: str,
+    body: str | None,
     to: str | None = None,
     reply_to: str | None = None,
     ref_table: RefTable | None = None,
+    check_only: bool = False,
 ) -> str:
     """Send a WhatsApp text message.  Guardrails live in the adapter."""
     cfg = sources.get(source)
@@ -953,10 +1020,27 @@ async def send_message(
     try:
         async with adapter:
             if reply_to:
-                msg = await adapter.read_message(_resolve_ref(reply_to, ref_table))
+                from ts4k.adapters.whatsapp import recipient_jid
+                target = _resolve_ref(reply_to, ref_table)
+                if (":" not in target or _prefix_from_id(target, _ensure_sources()) != source
+                        or not target.removeprefix(f"{source}:")):
+                    return f"Error: --reply-to must resolve to a message from {source!r}"
+                msg = await adapter.read_message(target)
                 to = msg.get("chat_jid", "")
-                if not to:
-                    return f"Error: could not resolve the chat for {reply_to!r}"
+                # A reply has to identify the original direct chat, including
+                # its namespace. Only an explicit --to can be a phone number.
+                if not to or "@" not in to or recipient_jid(to) != to:
+                    return f"Error: could not resolve a direct chat for {reply_to!r}"
+            if check_only:
+                from ts4k.adapters.whatsapp import MIN_OWN_MESSAGES
+                from ts4k.core.levels import AccessLevel, parse_level
+                jid, own = await adapter.check_recipient(to)
+                level = parse_level(cfg.get("level"))
+                allowed = level >= AccessLevel.SEND and own >= MIN_OWN_MESSAGES
+                return (f"check|{source}:{jid}|distinct_outgoing={own}|minimum={MIN_OWN_MESSAGES}"
+                        f"|level={level.name.lower()}|{'eligible' if allowed else 'blocked'}|nothing sent")
+            if not body:
+                return "Error: message body required"
             result = await adapter.send_text(to, body)
         return f"sent|{source}:{result['chat_jid']}|{result['id'] or '-'}"
     except (PermissionError, ValueError, NotImplementedError) as e:

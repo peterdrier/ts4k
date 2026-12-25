@@ -471,6 +471,7 @@ class GcalHarness(GoogleHarness):
 
 class WhatsAppHarness(Harness):
     cfg: dict = {}
+    thread_id = Harness.msg_id  # message context is anchored to a message
 
     def build(self):
         jid = "34600000000@s.whatsapp.net"
@@ -515,7 +516,15 @@ class WhatsAppHarness(Harness):
             harness._enter(f"send {payload}", write=True)
             return {"success": True, "id": "w1"}
 
+        async def api_get(path, **params):
+            harness._enter(path)
+            if path == "/api/health":
+                return httpx.Response(204)
+            assert path == "/api/direct-history"
+            return httpx.Response(200, json={"jid": params["jid"], "own_messages": 5})
+
         adapter._session = SimpleNamespace(call_tool=call_tool)
+        adapter._api_get = api_get
         adapter._post_send = post_send
 
 
@@ -1054,7 +1063,7 @@ MUTATING = {
 READS = {
     "connect", "disconnect", "whatsnew", "list_messages", "read_message", "read_thread",
     "download_media", "mailbox_stats", "list_events", "read_event", "list_calendars",
-    "list_contacts", "discover_mailboxes",
+    "list_contacts", "discover_mailboxes", "require_connected", "message_pages", "check_recipient",
 }
 
 
@@ -1083,14 +1092,7 @@ _GATED = [
 
 
 def _writer_harness(spec, level: str | None) -> Harness:
-    harness = _harness(spec, level=level)
-    if spec.name == "whatsapp":
-        # send_text also needs five own messages in the chat.
-        harness.data["list_messages"] = [
-            {"id": f"o{i}", "chat_jid": "34600000000@s.whatsapp.net", "is_from_me": True}
-            for i in range(5)
-        ]
-    return harness
+    return _harness(spec, level=level)
 
 
 @pytest.mark.parametrize("spec,op", _GATED)

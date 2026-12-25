@@ -51,9 +51,27 @@ def _resolve_o365_username(cfg: dict[str, Any]) -> str | None:
     return None
 
 
+async def whatsapp_sessions() -> dict[str, bool]:
+    """Check current connection state separately from configured credentials."""
+    async def probe(prefix: str, cfg: dict) -> bool:
+        try:
+            async with asyncio.timeout(8):
+                async with _make_adapter(prefix, cfg) as adapter:
+                    await adapter.require_connected()
+            return True
+        except Exception as exc:
+            logger.warning("[%s] WhatsApp session check failed: %s", prefix, exc)
+            return False
+
+    checks = {p: probe(p, cfg) for p, cfg in _ensure_sources().items()
+              if cfg.get("provider") == "whatsapp"}
+    return dict(zip(checks, await asyncio.gather(*checks.values())))
+
+
 def get_status(
     mailbox_stats_data: dict[str, dict | None] | None = None,
     fmt: str = "pipe",
+    sessions: dict[str, bool] | None = None,
 ) -> str:
     """Return operational status summary as a string.
 
@@ -88,6 +106,11 @@ def get_status(
                 suffix = f"{reason} — ts4k auth {prefix}"
             elif health.status == "error":
                 suffix = f" — {health.detail}"
+            elif provider == "whatsapp" and sessions is not None:
+                if sessions.get(prefix):
+                    suffix = " — connected"
+                else:
+                    tag, suffix = "error", " — WhatsApp disconnected or unavailable. Archive may be stale."
 
             lines.append(f"  {prefix:<4}{provider:<10}{detail:<30}[{tag}]{suffix}")
     else:

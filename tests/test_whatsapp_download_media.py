@@ -27,8 +27,13 @@ def _context_response(chat_jid: str | None) -> str:
 
 
 @pytest.mark.asyncio
-async def test_resolves_chat_jid_then_calls_bridge(monkeypatch):
+async def test_resolves_chat_jid_then_calls_bridge(monkeypatch, tmp_path):
     adapter = _adapter()
+    store = tmp_path / "store"
+    adapter._config.bridge_token_file = str(store / "api_token")
+    media = store / "123@s.whatsapp.net" / "msg1.jpg"
+    media.parent.mkdir(parents=True)
+    media.write_bytes(b"fixture")
     calls = []
 
     async def fake_call_tool(name, arguments):
@@ -39,7 +44,7 @@ async def test_resolves_chat_jid_then_calls_bridge(monkeypatch):
             return json.dumps({
                 "success": True,
                 "message": "Media downloaded successfully",
-                "file_path": "/store/media/123/msg1.jpg",
+                "file_path": "/app/store/123@s.whatsapp.net/msg1.jpg",
                 "is_thumbnail": False,
             })
         raise AssertionError(f"unexpected tool call: {name}")
@@ -52,9 +57,39 @@ async def test_resolves_chat_jid_then_calls_bridge(monkeypatch):
     assert calls[1] == ("download_media", {"message_id": "msg1", "chat_jid": "123@s.whatsapp.net"})
     assert result == {
         "success": True,
-        "file_path": "/store/media/123/msg1.jpg",
+        "file_path": str(media.resolve()),
         "message": "Media downloaded successfully",
     }
+
+
+def test_bridge_store_only_accepts_native_or_mounted_files_in_requested_chat(tmp_path):
+    adapter = WhatsAppAdapter(WhatsAppAdapterConfig(bridge_store=str(tmp_path)))
+    chat = "55555@lid"
+    for subdir in ("", "thumbnails/"):
+        relative = f"{subdir}{chat}/img.jpg"
+        local = tmp_path / relative
+        local.parent.mkdir(parents=True)
+        local.write_bytes(b"fixture")
+        for path in (str(local), "/app/store/" + relative):
+            assert adapter._local_media_path(path, chat) == local.resolve()
+            assert adapter._local_media_path(path, "77777@lid") is None
+    (tmp_path / "api_token").write_bytes(b"test")
+    for value in ("api_token", chat + "/../api_token", chat + "/..\\api_token",
+                  chat + "/missing", "thumbnails/" + chat + "/../../api_token"):
+        assert adapter._local_media_path("/app/store/" + value, chat) is None
+    assert adapter._local_media_path(str(tmp_path / "api_token"), chat) is None
+
+
+def test_bridge_store_refuses_symlink_escape(tmp_path):
+    adapter = WhatsAppAdapter(WhatsAppAdapterConfig(bridge_store=str(tmp_path)))
+    (tmp_path / "api_token").write_bytes(b"test")
+    link = tmp_path / "55555@lid" / "img.jpg"
+    link.parent.mkdir()
+    try:
+        link.symlink_to(tmp_path / "api_token")
+    except OSError:
+        pytest.skip("symlinks unavailable")
+    assert adapter._local_media_path(str(link), "55555@lid") is None
 
 
 @pytest.mark.asyncio

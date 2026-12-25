@@ -18,6 +18,7 @@ from typing import TYPE_CHECKING
 from xml.sax.saxutils import escape as xml_escape, quoteattr as xml_quoteattr
 
 from ts4k.core.tz import display_tzinfo, parse_utc, tzinfo_for
+from ts4k.state.refs import message_ref_id
 
 if TYPE_CHECKING:
     from datetime import tzinfo
@@ -709,14 +710,14 @@ def _listing_pipe_legacy(messages: list[dict]) -> str:
             snippet = _snippet_field(msg)
             lines.append(
                 f"{_unread_marker(msg)}|{_source(msg)}|{msg.get('from', '')}|{msg.get('subject', '')}"
-                f"|{msg.get('date', '')}|{msg.get('id', '')}|{_size(msg)}|{snippet}"
+                f"|{msg.get('date', '')}|{message_ref_id(msg)}|{_size(msg)}|{snippet}"
             )
     else:
         lines = [" |SOURCE|FROM|SUBJECT|DATE|ID|SIZE"]
         for msg in messages:
             lines.append(
                 f"{_unread_marker(msg)}|{_source(msg)}|{msg.get('from', '')}|{msg.get('subject', '')}"
-                f"|{msg.get('date', '')}|{msg.get('id', '')}|{_size(msg)}"
+                f"|{msg.get('date', '')}|{message_ref_id(msg)}|{_size(msg)}"
             )
     return "\n".join(lines)
 
@@ -741,7 +742,7 @@ def _listing_pipe_refs(messages: list[dict], ref_map: dict[str, int]) -> str:
         for date_label, group_msgs in groups:
             lines.append(f"--- {date_label} ---")
             for msg in group_msgs:
-                ref = ref_map.get(msg.get("id", ""), 0)
+                ref = ref_map.get(message_ref_id(msg), 0)
                 ts = _compact_ts(msg.get("date", ""), "time")
                 row = f"{_unread_marker(msg)}|{ref}|{_source(msg)}|{msg.get('from', '')}|{msg.get('subject', '')}|{ts}|{_size(msg)}"
                 if has_snippets:
@@ -749,7 +750,7 @@ def _listing_pipe_refs(messages: list[dict], ref_map: dict[str, int]) -> str:
                 lines.append(row)
     else:
         for msg in messages:
-            ref = ref_map.get(msg.get("id", ""), 0)
+            ref = ref_map.get(message_ref_id(msg), 0)
             ts = _compact_ts(msg.get("date", ""), precision)
             row = f"{_unread_marker(msg)}|{ref}|{_source(msg)}|{msg.get('from', '')}|{msg.get('subject', '')}|{ts}|{_size(msg)}"
             if has_snippets:
@@ -830,7 +831,7 @@ def _message_pipe(message: dict) -> str:
     """
     header = (
         f"{_source(message)}|{message.get('from', '')}|{message.get('subject', '')}"
-        f"|{message.get('date', '')}|{message.get('id', '')}|{_size(message)}"
+        f"|{message.get('date', '')}|{message_ref_id(message)}|{_size(message)}"
     )
     body = message.get("body", "")
     parts = [header]
@@ -1107,7 +1108,7 @@ def _listing_json(messages: list[dict]) -> str:
             "from": msg.get("from", ""),
             "subject": msg.get("subject", ""),
             "date": msg.get("date", ""),
-            "id": msg.get("id", ""),
+            "id": message_ref_id(msg),
             "size": _size(msg),
         }
         if "unread" in msg:
@@ -1144,7 +1145,7 @@ def _message_json(message: dict) -> str:
         "from": message.get("from", ""),
         "subject": message.get("subject", ""),
         "date": message.get("date", ""),
-        "id": message.get("id", ""),
+        "id": message_ref_id(message),
         "size": _size(message),
         "body": message.get("body", ""),
     }
@@ -1194,7 +1195,7 @@ def _listing_xml(messages: list[dict]) -> str:
     lines = ["<msgs>"]
     for msg in messages:
         attrs = (
-            f' id={xml_quoteattr(msg.get("id", ""))}'
+            f' id={xml_quoteattr(message_ref_id(msg))}'
             f' from={xml_quoteattr(msg.get("from", ""))}'
             f' subject={xml_quoteattr(msg.get("subject", ""))}'
             f' date={xml_quoteattr(msg.get("date", ""))}'
@@ -1244,7 +1245,7 @@ def _message_xml(message: dict) -> str:
         </e>
     """
     attrs = (
-        f' id={xml_quoteattr(message.get("id", ""))}'
+        f' id={xml_quoteattr(message_ref_id(message))}'
         f' from={xml_quoteattr(message.get("from", ""))}'
         f' subject={xml_quoteattr(message.get("subject", ""))}'
         f' date={xml_quoteattr(message.get("date", ""))}'
